@@ -1,6 +1,7 @@
 import http.server
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -10,7 +11,7 @@ import zipfile
 from functools import partial
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from ikemen_roster import archive, characters, engine, env, grid, manager, net, selectdef, sources  # noqa: E402
+from ikemen_roster import archive, characters, downloads, engine, env, grid, manager, net, portrait, selectdef, sources  # noqa: E402
 from ikemen_roster.errors import RosterError  # noqa: E402
 
 SELECT = ("; help text mentioning [Characters]\r\n[Characters]\r\n ;kfm, stages/a.def\r\nkfm, stages/kfm.def\r\n"
@@ -211,6 +212,47 @@ class ManagerTests(Case):
         self.assertEqual(os.listdir(self.engine.chars_dir), ["Ryu (B)"])
         self.assertEqual(len(selectdef.entries(self.engine.select_def)), 2)
         self.assertEqual(os.listdir(self.p("game", ".roster-tmp")), [])
+
+
+class Updates(unittest.TestCase):
+    def test_has_update(self):
+        new = manager.Manager.has_update
+        self.assertFalse(new({"sha256": "AB", "size": 1, "modified": "2026-02-01"}, {"sha256": "ab", "size": 2}))
+        self.assertTrue(new({"sha256": "cd"}, {"sha256": "ab"}))
+        self.assertTrue(new({"size": 2}, {"sha256": "ab", "size": 1}))
+        self.assertTrue(new({"size": 1, "modified": "2026-02-01"}, {"size": 1, "modified": "2026-01-01"}))
+        self.assertFalse(new({"size": 1, "modified": "2026-01-01"}, {"size": 1, "modified": "2026-01-01"}))
+
+
+class DownloadsFolder(Case):
+    def test_only_the_expected_finished_file(self):
+        self.write("ryu.zip", "old")
+        watch = downloads.Watch("ryu.zip", 5, self.dir)
+        self.assertIsNone(watch.check())
+        self.write("other.zip", "unrelated")
+        self.write("ryu (1).zip", "ne")
+        self.write("ryu (1).zip.part", "w")
+        self.assertIsNone(watch.check() or watch.check())
+        os.remove(self.p("ryu (1).zip.part"))
+        self.write("ryu (1).zip", "newer")
+        self.assertIsNone(watch.check())  # wait until it has stopped growing
+        self.assertEqual(watch.check(), self.p("ryu (1).zip"))
+
+
+class Portraits(unittest.TestCase):
+    def test_compressed_sprites(self):
+        self.assertEqual(portrait._rle8(bytes([0x43, 7, 9]), 4), bytes([7, 7, 7, 9]))
+        self.assertEqual(portrait._rle5(bytes([1, 0x81, 5, 0x23]), 4), bytes([5, 5, 3, 3]))
+        # literal run of three 2s, then copy five from one back
+        self.assertEqual(portrait._lz5(bytes([0b10, 0x62, 0x04, 0x00]), 8), bytes([2] * 8))
+
+    def test_sff_v2(self):
+        header = b"ElecbyteSpr\0" + bytes([0, 0, 0, 2]) + bytes(20)
+        body = struct.pack("<7I", 512, 1, 540, 1, 556, 0, 0) + bytes(512 - 64)
+        sprite = struct.pack("<4H2hH2B2I2H", 9000, 1, 2, 1, 0, 0, 0, 0, 8, 12, 2, 0, 0)
+        palette = struct.pack("<4H2I", 1, 1, 3, 0, 0, 12)
+        data = header + body + sprite + palette + bytes([0, 0, 0, 0, 1, 2, 3, 0, 4, 5, 6, 0]) + bytes([0, 2])
+        self.assertEqual(portrait._v2(data), (2, 1, bytes([0, 0, 0, 0, 4, 5, 6, 255])))
 
 
 class MediaFire(unittest.TestCase):

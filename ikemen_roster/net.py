@@ -10,7 +10,7 @@ import urllib.parse
 import urllib.request
 
 from . import __version__
-from .errors import Cancelled, RosterError
+from .errors import Cancelled, DownloadError, RosterError, Unreachable
 
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) IkemenRoster/" + __version__
 TIMEOUT = 30
@@ -39,18 +39,18 @@ def _open(url, headers=None):
         return _opener.open(request, timeout=TIMEOUT)
     except urllib.error.HTTPError as e:
         if e.code in (404, 410):
-            raise RosterError(f"{host} says this file no longer exists. The creator may have moved it; "
+            raise DownloadError(f"{host} says this file no longer exists. The creator may have moved it; "
                               "open their page to look for a new link.") from e
         if e.code in (403, 429):
-            raise RosterError(f"{host} refused the request (error {e.code}). Wait a few minutes and "
+            raise DownloadError(f"{host} refused the request (error {e.code}). Wait a few minutes and "
                               "retry, or open the page in your browser.") from e
-        raise RosterError(f"{host} had a problem (error {e.code}). Try again later.") from e
+        raise DownloadError(f"{host} had a problem (error {e.code}). Try again later.") from e
     except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
         reason = getattr(e, "reason", e)
         if isinstance(reason, ssl.SSLError):
             raise RosterError(f"Couldn't make a secure connection to {host}. Check that your "
                               "computer's date and time are right, then retry.") from e
-        raise RosterError(f"Couldn't reach {host}. Check your internet connection, then retry.") from e
+        raise Unreachable(f"Couldn't reach {host}. Check your internet connection, then retry.") from e
 
 
 def quote_url(url):
@@ -99,7 +99,7 @@ def download(url, folder, progress=None, cancelled=None, sha256=None, size=None)
     digest = hashlib.sha256()
     with _open(url) as r:
         if "text/html" in (r.headers.get_content_type() or ""):
-            raise RosterError("The link opened a web page instead of a file. Open the page in "
+            raise DownloadError("The link opened a web page instead of a file. Open the page in "
                               "your browser and download it there.")
         total = int(r.headers.get("Content-Length") or 0) or size or 0
         path = os.path.join(folder, _filename(r, url))
@@ -122,7 +122,7 @@ def download(url, folder, progress=None, cancelled=None, sha256=None, size=None)
             if announced and done != announced:
                 raise RosterError("The download stopped early. Retry.")
             if sha256 and digest.hexdigest() != sha256.lower():
-                raise RosterError("The downloaded file doesn't match its checksum, so it was deleted. "
+                raise DownloadError("The downloaded file doesn't match its checksum, so it was deleted. "
                                   "Retry; if it happens again, the creator has probably replaced the file.")
             os.replace(part, path)
         except (OSError, http.client.HTTPException) as e:

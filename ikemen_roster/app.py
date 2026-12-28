@@ -1,82 +1,367 @@
-"""The window. Slow work runs on a thread pool; QML only ever sees plain values."""
+"""The window's backend. Slow work runs on thread pools; QML only ever sees plain values."""
 import os
 import sys
 import threading
+from collections import Counter
 
-from PySide6.QtCore import Property, QObject, QThreadPool, QUrl, Signal, Slot
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtCore import (Property, QAbstractListModel, QByteArray, QModelIndex, QObject, QStandardPaths, Qt,
+                            QThreadPool, QTimer, QUrl, Signal, Slot)
+from PySide6.QtGui import QFontDatabase, QGuiApplication
 from PySide6.QtQml import QQmlApplicationEngine
 
-from . import catalog, env
-from .engine import DEFAULT_DIR, Engine, latest_release
-from .errors import Cancelled, RosterError
+from . import catalog, downloads, env, portrait, settings, sources
+from .engine import Engine, latest_release
+from .errors import Cancelled, DownloadError, RosterError
+from .gamepad import Gamepads
 from .manager import Manager
 
+HERE = os.path.dirname(os.path.abspath(__file__))
 PARALLEL_DOWNLOADS = 3
+IDLE = {"text": "", "progress": 0.0, "busy": False, "error": False, "watching": False}
+FACETS = ("game", "creator", "style")
+
+
+def megabytes(size):
+    return f"{size / 1e9:.2f} GB" if size >= 1e9 else f"{size / 1e6:.1f} MB"
+
+
+class Roster(QAbstractListModel):
+    """The cards on screen: catalog entries plus characters the player added, filtered."""
+
+    ROLES = ("key", "name", "creator", "game", "style", "engine", "origin", "sizeText", "installed", "update",
+             "ticked", "busy", "progress", "text", "error", "watching", "portrait", "local", "bonus", "adult")
+    countChanged = Signal()
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.rows = []
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    count = Property(int, rowCount, notify=countChanged)
+
+    def roleNames(self):
+        return {Qt.UserRole + i: QByteArray(name.encode()) for i, name in enumerate(self.ROLES)}
+
+    def data(self, index, role):
+        i = role - Qt.UserRole
+        return self.rows[index.row()][self.ROLES[i]] if index.isValid() and 0 <= i < len(self.ROLES) else None
+
+    @Slot(int, result="QVariantMap")
+    def get(self, row):
+        return self.rows[row] if 0 <= row < len(self.rows) else {}
+
+    @Slot(str, result=int)
+    def indexOf(self, key):
+        return next((i for i, r in enumerate(self.rows) if r["key"] == key), -1)
+
+    def show(self, rows):
+        if [r["key"] for r in rows] == [r["key"] for r in self.rows]:
+            for i, (old, new) in enumerate(zip(self.rows, rows)):
+                if old != new:
+                    self.rows[i] = new
+                    self.dataChanged.emit(self.index(i), self.index(i))
+            return
+        self.beginResetModel()
+        self.rows = rows
+        self.endResetModel()
+        self.countChanged.emit()
 
 
 class Backend(QObject):
     changed = Signal()
-    _update = Signal(str, dict)  # crosses from worker threads to the window's thread
+    toast = Signal(str)
+    _update = Signal(str, dict)  # these three cross from worker threads to the window's thread
+    _done = Signal(str, bool)
+    _portrait = Signal(str, str)
 
-    def __init__(self, folder):
+    def __init__(self, options=None):
         super().__init__()
-        self.engine = Engine(folder)
-        self.manager = Manager(self.engine)
-        self.entries = {e["id"]: e for e in catalog.load()}
+        self.settings = options or settings.load()
+        self.catalog = catalog.load()
+        self.entries = {e["id"]: e for e in self.catalog["characters"]}
+        self.roster = Roster(self)
+        self.filters = {"search": "", "show": "all", **dict.fromkeys(FACETS, "")}
+        self.ticked, self.jobs, self.cancels, self.watches, self.portraits = set(), {}, {}, {}, {}
+        self.waiting = []  # characters picked before the engine was installed
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(PARALLEL_DOWNLOADS)
-        self.jobs = {}  # id -> {"text", "progress", "busy", "error"}
-        self.cancels = {}
+        self.portrait_pool = QThreadPool(self)
+        self.portrait_pool.setMaxThreadCount(1)
         self._update.connect(self._apply)
+        self._done.connect(self._finished)
+        self._portrait.connect(self._got_portrait)
+        self.watch_timer = QTimer(self)
+        self.watch_timer.timeout.connect(self._check_downloads)
+        self._use_folder(self.settings["folder"])
 
-    @Slot(str, dict)
-    def _apply(self, key, values):
-        self.jobs[key] = {**self.jobs.get(key, {}), **values}
+    def _use_folder(self, folder):
+        self.engine = Engine(folder)
+        self.manager = Manager(self.engine)
+        self._reload()
+
+    # -- what's on disk --------------------------------------------------------------
+    def _reload(self):
+        """Read the game folder again, after anything changed it."""
+        ready = self.engine.installed
+        self.records = self.manager.installed() if ready else {}
+        self.locals = {"folder:" + c["folder"]: c for c in self.manager.local()} if ready else {}
+        self.engine_version = self.engine.version or ""
+        self.ticked = {k for k in self.ticked if k in self.entries and (k not in self.records or self._outdated(k))}
+        for key, record in self.records.items():
+            first = record["chars"][0]
+            self._load_portrait(key, os.path.join(self.engine.chars_dir, first["folder"], first["def"]))
+        for key, found in self.locals.items():
+            self._load_portrait(key, found["def_path"])
+        self._refresh()
+
+    def _load_portrait(self, key, def_path):
+        folder, name = os.path.split(def_path)
+
+        def run():
+            real = portrait.characters.find_file(folder, name)
+            self._portrait.emit(key, portrait.cached(real) if real else "")
+        self.portrait_pool.start(run)
+
+    @Slot(str, str)
+    def _got_portrait(self, key, path):
+        url = QUrl.fromLocalFile(path).toString() if path else ""
+        if self.portraits.get(key, "") != url:
+            self.portraits[key] = url
+            self._refresh()
+
+    def _outdated(self, key):
+        return key in self.records and key in self.entries and \
+            self.manager.has_update(self.entries[key], self.records[key])
+
+    # -- building the list -----------------------------------------------------------
+    def _all_rows(self):
+        def row(key, **values):
+            job = {**IDLE, **self.jobs.get(key, {})}
+            return {"key": key, "style": "Not stated", "engine": "", "origin": "", "sizeText": "", "local": False,
+                    "bonus": False, "adult": False, "installed": key in self.records, "update": self._outdated(key),
+                    "ticked": key in self.ticked, "portrait": self.portraits.get(key, "") , **job, **values}
+        rows = [row(k, name=e["name"], creator=e["creator"], game=e["game"], style=e.get("style") or "Not stated",
+                    engine=e.get("engine", ""), origin=e.get("origin", ""), adult=bool(e.get("adult")),
+                    bonus=bool(e.get("bonus")), sizeText=megabytes(e.get("size") or 0),
+                    portrait=self.portraits.get(k, "") if k in self.records else "")
+                for k, e in self.entries.items()]
+        rows += [row(k, name=r["chars"][0]["name"], creator=r["chars"][0]["author"] or "Unknown", game="Added by you",
+                     local=True, sizeText=megabytes(r.get("size") or 0))
+                 for k, r in self.records.items() if k not in self.entries]
+        rows += [row(k, name=c["name"], creator=c["author"] or "Unknown", game="Already in your game", local=True,
+                     installed=True) for k, c in self.locals.items()]
+        if not self.settings["show_adult"]:
+            rows = [r for r in rows if not r["adult"]]
+        return sorted(rows, key=lambda r: (r["name"].lower(), r["creator"].lower()))
+
+    def _matches(self, row, skip=None):
+        f = self.filters
+        words = f["search"].lower().split()
+        haystack = " ".join((row["name"], row["creator"], row["game"], row["origin"], row["style"])).lower()
+        shown = {"all": True, "installed": row["installed"], "missing": not row["installed"],
+                 "updates": row["update"]}[f["show"]]
+        return shown and all(w in haystack for w in words) and \
+            all(k == skip or not f[k] or row[k] == f[k] for k in FACETS)
+
+    def _refresh(self):
+        self.rows = self._all_rows()
+        self.roster.show([r for r in self.rows if self._matches(r)])
         self.changed.emit()
 
-    def _start(self, key, work, done):
-        if self.jobs.get(key, {}).get("busy"):
+    @Property(QObject, constant=True)
+    def model(self):
+        return self.roster
+
+    @Property("QVariantList", notify=changed)
+    def sidebar(self):
+        """Flat rows for the filter list: headings and choices with counts."""
+        rows = []
+
+        def choice(kind, value, label, count):
+            rows.append({"heading": False, "kind": kind, "value": value, "label": label, "count": count,
+                         "active": self.filters[kind] == value})
+        choice("show", "all", "All characters", len(self.rows))
+        choice("show", "installed", "Installed", sum(r["installed"] for r in self.rows))
+        choice("show", "missing", "Not installed", sum(not r["installed"] for r in self.rows))
+        choice("show", "updates", "Updates", sum(r["update"] for r in self.rows))
+        for kind in FACETS:
+            rows.append({"heading": True, "label": kind.capitalize(), "kind": "", "value": "", "count": 0,
+                         "active": False})
+            counts = Counter(r[kind] for r in self.rows if self._matches(r, skip=kind))
+            if self.filters[kind]:
+                counts.setdefault(self.filters[kind], 0)
+            for value, count in sorted(counts.items(), key=lambda c: (-c[1], c[0])):
+                choice(kind, value, value, count)
+        rows.append({"heading": True, "label": "Adult content", "kind": "", "value": "", "count": 0, "active": False})
+        rows.append({"heading": False, "kind": "adult", "value": "", "label": "Show it too", "active": self.showAdult,
+                     "count": "On" if self.showAdult else "Off"})
+        return rows
+
+    @Slot(str, str)
+    def setFilter(self, kind, value):
+        """Choosing an active game, creator or style again clears it."""
+        if kind == "adult":
+            self.showAdult = not self.showAdult
             return
+        self.filters[kind] = "" if kind in FACETS and self.filters[kind] == value else value
+        self._refresh()
+
+    @Slot()
+    def clearFilters(self):
+        self.filters.update({"search": "", "show": "all", **dict.fromkeys(FACETS, "")})
+        self._refresh()
+
+    @Property(str, notify=changed)
+    def search(self):
+        return self.filters["search"]
+
+    @Property(bool, notify=changed)
+    def filtered(self):
+        return any(self.filters[k] for k in ("search", *FACETS)) or self.filters["show"] != "all"
+
+    # -- ticking ---------------------------------------------------------------------
+    def _tickable(self, row):
+        return not row["local"] and not row["busy"] and (not row["installed"] or row["update"])
+
+    @Slot(str)
+    def toggle(self, key):
+        row = next((r for r in self.rows if r["key"] == key), None)
+        if row and self._tickable(row):
+            self.ticked ^= {key}
+            self._refresh()
+
+    @Slot()
+    def tickShown(self):
+        """Select all: everything on screen, or untick it if it's all ticked already."""
+        keys = {r["key"] for r in self.roster.rows if self._tickable(r)}
+        self.ticked = self.ticked - keys if keys and keys <= self.ticked else self.ticked | keys
+        self._refresh()
+
+    @Slot()
+    def untickAll(self):
+        self.ticked.clear()
+        self._refresh()
+
+    @Property("QVariantList", notify=changed)
+    def bundles(self):
+        result = []
+        for i, b in enumerate(self.catalog["bundles"]):
+            ids = [k for k in b["ids"] if k in self.entries]
+            left = [k for k in ids if k not in self.records]
+            result.append({"index": i, "name": b["name"], "count": len(ids), "done": not left,
+                           "active": bool(left) and set(left) <= self.ticked})
+        return result
+
+    @Slot(int)
+    def tickBundle(self, index):
+        keys = {r["key"] for r in self.rows if r["key"] in self.catalog["bundles"][index]["ids"] and self._tickable(r)}
+        self.ticked = self.ticked - keys if keys and keys <= self.ticked else self.ticked | keys
+        self._refresh()
+
+    @Property("QVariantMap", notify=changed)
+    def summary(self):
+        size = sum(self.entries[k].get("size") or 0 for k in self.ticked)
+        shown = [r for r in self.roster.rows if self._tickable(r)]
+        return {"ticked": len(self.ticked), "size": megabytes(size), "updates": sum(r["update"] for r in self.rows),
+                "installed": sum(r["installed"] for r in self.rows), "total": len(self.rows),
+                "allTicked": bool(shown) and all(r["ticked"] for r in shown), "canTick": bool(shown),
+                "active": sum(j["busy"] or j["watching"] for k, j in self.jobs.items()),
+                "failed": sum(j["error"] for k, j in self.jobs.items())}
+
+    # -- jobs ------------------------------------------------------------------------
+    @Slot(str, dict)
+    def _apply(self, key, values):
+        self.jobs[key] = {**IDLE, **self.jobs.get(key, {}), **values}
+        self._refresh()
+
+    def _start(self, key, work):
+        """Run work(progress, cancelled) -> closing message on a download thread."""
+        if self.jobs.get(key, IDLE)["busy"]:
+            return
+        self.watches.pop(key, None)
         cancel = self.cancels[key] = threading.Event()
-        self._apply(key, {"text": "Waiting...", "progress": 0.0, "busy": True, "error": False})
+        self.jobs.pop(key, None)  # newest job goes last in the downloads list
+        self._apply(key, {"text": "Waiting for its turn", "busy": True})
+        last = [-1.0]
 
         def progress(got, total):
             share = got / total if total else 0.0
-            if share - progress.last >= 0.01 or share >= 1:
-                progress.last = share
-                text = "Unpacking..." if share >= 1 else f"{got / 1e6:.1f} of {total / 1e6:.1f} MB"
+            if share - last[0] >= 0.01 or share >= 1 > last[0]:
+                last[0] = share
+                text = "Unpacking" if share >= 1 else f"{got / 1e6:.1f} of {total / 1e6:.1f} MB"
                 self._update.emit(key, {"text": text, "progress": share})
-        progress.last = -1
 
         def run():
+            result = {"busy": False, "progress": 0.0}
             try:
                 if cancel.is_set():
                     raise Cancelled()
-                self._update.emit(key, {"text": "Connecting..."})
-                self._update.emit(key, {"text": done(work(progress, cancel.is_set)), "busy": False})
+                self._update.emit(key, {"text": "Connecting"})
+                result.update(text=work(progress, cancel.is_set), progress=1.0)
             except Cancelled:
-                self._update.emit(key, {"text": "Cancelled", "progress": 0.0, "busy": False})
+                result.update(text="Cancelled")
             except RosterError as e:
-                self._update.emit(key, {"text": str(e), "busy": False, "error": True})
+                result.update(text=str(e), error=True, browser=isinstance(e, DownloadError))
             except Exception as e:  # never leave a job spinning
-                self._update.emit(key, {"text": f"Something unexpected went wrong: {e}. Retry.",
-                                        "busy": False, "error": True})
+                result.update(text=f"Something unexpected went wrong ({e}). Retry.", error=True)
+            self._update.emit(key, result)
+            self._done.emit(key, result["progress"] == 1.0)
         self.pool.start(run)
 
-    @Property(dict, notify=changed)
-    def engineInfo(self):
-        idle = {"text": "", "progress": 0.0, "busy": False, "error": False}
-        return {**idle, **self.jobs.get("engine", {}), "installed": self.engine.installed,
-                "version": self.engine.version or "", "folder": self.engine.folder}
+    @Slot(str, bool)
+    def _finished(self, key, ok):
+        self._reload()
+        if key == "engine":
+            keys, self.waiting = self.waiting, []
+            for k in keys:
+                if ok:
+                    self._install(k)
+                else:
+                    self._apply(k, {"text": "The engine didn't install. Fix that first, then retry.", "error": True})
+        elif self.jobs[key].get("browser") and not self.watches:
+            self.useBrowser(key)
 
-    @Property(list, notify=changed)
-    def characters(self):
-        installed = self.manager.installed() if self.engine.installed else {}
-        idle = {"text": "", "progress": 0.0, "busy": False, "error": False}
-        return [{**idle, **self.jobs.get(k, {}), "key": k, "name": e["name"], "creator": e["creator"],
-                 "game": e["game"], "size": f"{(e.get('size') or 0) / 1e6:.1f} MB", "installed": k in installed}
-                for k, e in self.entries.items()]
+    @Property("QVariantList", notify=changed)
+    def downloads(self):
+        rows = []
+        for key, job in reversed(self.jobs.items()):
+            entry = self.entries.get(key)
+            name = "Ikemen GO" if key == "engine" else entry["name"] if entry else os.path.basename(key[5:])
+            rows.append({**IDLE, **job, "key": key, "name": name, "web": entry is not None,
+                         "finished": not (job["busy"] or job["error"] or job["watching"])})
+        return rows
+
+    @Slot()
+    def clearFinished(self):
+        self.jobs = {k: j for k, j in self.jobs.items() if j["busy"] or j["error"] or j["watching"]}
+        self._refresh()
+
+    @Slot(str)
+    def cancel(self, key):
+        if key in self.watches:
+            del self.watches[key]
+            self._apply(key, {"text": "Cancelled", "watching": False})
+        elif key in self.cancels:
+            self.cancels[key].set()
+            self._apply(key, {"text": "Cancelling"})
+
+    @Slot(str)
+    def retry(self, key):
+        if key == "engine":
+            self.installEngine()
+        elif key.startswith("file:"):
+            self.jobs.pop(key, None)
+            self._refresh()
+        else:
+            self.install([key])
+
+    # -- engine ----------------------------------------------------------------------
+    @Property("QVariantMap", notify=changed)
+    def engineInfo(self):
+        return {**IDLE, **self.jobs.get("engine", {}), "installed": bool(self.engine_version) or self.engine.installed,
+                "version": self.engine_version, "folder": self.engine.folder}
 
     @Slot()
     def installEngine(self):
@@ -84,55 +369,163 @@ class Backend(QObject):
             release = latest_release()
             self.engine.install(release, progress, cancelled)
             self.engine.add_shortcut()
-            return release
-        self._start("engine", work, lambda r: f"Version {r.version} is ready. It's in your app menu too.")
-
-    @Slot(str)
-    def install(self, key):
-        self._start(key, lambda p, c: self.manager.install_entry(self.entries[key], p, c),
-                    lambda record: record["notice"] or "Installed")
-
-    @Slot(str)
-    def cancel(self, key):
-        if key in self.cancels:
-            self.cancels[key].set()
-
-    @Slot(str)
-    def remove(self, key):
-        try:
-            self.manager.remove(key)
-            self._apply(key, {"text": "Removed", "error": False})
-        except RosterError as e:
-            self._apply(key, {"text": str(e), "error": True})
-
-    @Slot(str)
-    def openPage(self, key):
-        env.open_in_browser(self.entries[key]["page"])
+            return f"Version {release.version} is ready. It's in your app menu too."
+        self._start("engine", work)
 
     @Slot()
     def play(self):
         try:
             self.engine.play()
-            self._apply("engine", {"text": "Starting the game...", "error": False})
+            self.toast.emit("Starting Ikemen GO")
         except RosterError as e:
-            self._apply("engine", {"text": str(e), "error": True})
+            self.toast.emit(str(e))
+
+    # -- characters ------------------------------------------------------------------
+    @Slot()
+    def installTicked(self):
+        self.install([r["key"] for r in self.rows if r["key"] in self.ticked])
+
+    @Slot()
+    def updateAll(self):
+        self.install([r["key"] for r in self.rows if r["update"]])
+
+    @Slot(list)
+    def install(self, keys):
+        self.ticked -= set(keys)  # they're in the queue now; a failed one offers Retry
+        if self.engine.installed:
+            for key in keys:
+                self._install(key)
+            return
+        self.waiting += [k for k in keys if k not in self.waiting]
+        for key in keys:
+            self._apply(key, {"text": "Waiting for the engine", "error": False})
+        self.installEngine()
+
+    def _install(self, key):
+        entry = self.entries[key]
+
+        def work(progress, cancelled):
+            record = self.manager.install_entry(entry, progress, cancelled)
+            return record["notice"] or "Installed"
+        self._start(key, work)
+
+    @Slot(list)
+    def addArchives(self, urls):
+        """Zip, 7z or rar files the player picked or dropped on the window."""
+        for url in urls:
+            path = QUrl(url).toLocalFile()
+            if os.path.isfile(path):
+                name, size = os.path.basename(path), os.path.getsize(path)
+                known = next((k for k, e in self.entries.items()
+                              if e.get("size") == size and sources.file_name(e).lower() == name.lower()), None)
+                self._install_file(known or "file:" + name, path)
+
+    def _install_file(self, key, path):
+        def work(progress, cancelled):
+            record = self.manager.install_archive(path, self.entries.get(key), cancelled)
+            return record["notice"] or "Installed " + ", ".join(c["name"] for c in record["chars"])
+        self._start(key, work)
+
+    @Slot(str)
+    def remove(self, key):
+        try:
+            if key.startswith("folder:"):
+                self.manager.remove_folder(key[7:])
+            else:
+                self.manager.remove(key)
+            self.jobs.pop(key, None)
+        except RosterError as e:
+            self.toast.emit(str(e))
+        self._reload()
+
+    @Slot(str)
+    def openPage(self, key):
+        env.open_in_browser(self.entries[key]["page"])
+
+    @Slot(str)
+    def useBrowser(self, key):
+        """Let the player download it by hand; install it when it lands in ~/Downloads."""
+        entry = self.entries[key]
+        self.watches[key] = downloads.Watch(sources.file_name(entry), entry.get("size"))
+        gone = "removed" in self.jobs.get(key, IDLE)["text"]
+        env.open_in_browser(entry["url"] if sources.mediafire_key(entry["url"]) and not gone else entry["page"])
+        self._apply(key, {"text": "The download failed, so its page is open in your browser. Download the file "
+                                  "there and it will be installed for you.", "error": False, "watching": True})
+        self.watch_timer.start(1000)
+
+    @Slot()
+    def _check_downloads(self):
+        for key, watch in list(self.watches.items()):
+            path = watch.check()
+            if path:
+                del self.watches[key]
+                self._apply(key, {"watching": False})
+                self._install_file(key, path)
+            elif watch.expired:
+                del self.watches[key]
+                self._apply(key, {"watching": False, "error": True,
+                                  "text": "No file arrived in your Downloads folder. Retry, or add the file yourself."})
+        if not self.watches:
+            self.watch_timer.stop()
+
+    # -- preferences -----------------------------------------------------------------
+    def _set(self, name, value):
+        self.settings[name] = value
+        try:
+            settings.save(self.settings)
+        except OSError:
+            self.toast.emit("Your preferences couldn't be saved. Check that you own ~/.config.")
+        self._refresh()
+
+    listView = Property(bool, lambda self: self.settings["list_view"],
+                        lambda self, v: self._set("list_view", v), notify=changed)
+    showAdult = Property(bool, lambda self: self.settings["show_adult"],
+                         lambda self, v: self._set("show_adult", v), notify=changed)
+
+    @Slot(QUrl)
+    def setFolder(self, url):
+        if any(j["busy"] for j in self.jobs.values()):
+            self.toast.emit("Wait for the downloads to finish before changing folders.")
+            return
+        folder = url.toLocalFile()
+        # never unpack the engine loose into a folder full of other things
+        if os.path.isdir(folder) and os.listdir(folder) and not os.path.exists(os.path.join(folder, "Ikemen_GO_Linux")):
+            folder = os.path.join(folder, "Ikemen-GO")
+        self._set("folder", folder)
+        self._use_folder(folder)
+
+    def shut_down(self):
+        for cancel in self.cancels.values():
+            cancel.set()
+        self.pool.waitForDone()
+        self.portrait_pool.clear()
+        self.portrait_pool.waitForDone()
+
+
+def load_window(backend):
+    for name in sorted(os.listdir(os.path.join(HERE, "fonts"))):
+        if name.endswith(".ttf"):
+            QFontDatabase.addApplicationFont(os.path.join(HERE, "fonts", name))
+    engine = QQmlApplicationEngine()
+    engine.setInitialProperties({"backend": backend, "downloadsFolder": QUrl.fromLocalFile(
+        QStandardPaths.writableLocation(QStandardPaths.DownloadLocation))})
+    engine.load(QUrl.fromLocalFile(os.path.join(HERE, "Main.qml")))
+    return engine
 
 
 def main():
-    folder = os.environ.get("IKEMEN_ROSTER_FOLDER", DEFAULT_DIR)
+    from PySide6.QtQuick import QQuickWindow  # noqa: F401  (gives the window its real Python type)
     app = QGuiApplication(sys.argv)
     app.setApplicationName("Ikemen Roster")
     app.setDesktopFileName("ikemen-roster")
-    backend = Backend(folder)
-    engine = QQmlApplicationEngine()
-    engine.setInitialProperties({"backend": backend})
-    engine.load(QUrl.fromLocalFile(os.path.join(os.path.dirname(os.path.abspath(__file__)), "Main.qml")))
+    backend = Backend()
+    engine = load_window(backend)
     if not engine.rootObjects():
         return 1
+    pads = Gamepads(engine.rootObjects()[0])  # noqa: F841
     code = app.exec()
-    for cancel in backend.cancels.values():
-        cancel.set()
-    backend.pool.waitForDone()
+    backend.shut_down()
+    del engine
     return code
 
 

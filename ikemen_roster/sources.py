@@ -2,9 +2,10 @@
 import base64
 import html
 import re
+import urllib.parse
 
 from . import net
-from .errors import RosterError
+from .errors import DownloadError, RosterError
 
 MEDIAFIRE_INFO = "https://www.mediafire.com/api/1.5/file/get_info.php?quick_key={}&response_format=json"
 
@@ -60,9 +61,15 @@ def resolve(entry):
         return entry["url"], None, None
     info = mediafire_info([key]).get(key)
     if not info:
-        raise RosterError("This file was removed from MediaFire. Open the creator's page to look for a new link.")
+        raise DownloadError("This file was removed from MediaFire. Open the creator's page to look for a new link.")
     link = mediafire_button(net.get_text(f"https://www.mediafire.com/file/{key}/"))
     if not link:
-        raise RosterError("MediaFire didn't give a download link. Open the page in your browser and press "
+        raise DownloadError("MediaFire didn't give a download link. Open the page in your browser and press "
                           "'Download file' there.")
     return link, info["size"], info["sha256"]
+
+
+def file_name(entry):
+    """What the creator's file is called, to recognise it in ~/Downloads."""
+    url = entry["url"].removesuffix("/file") if mediafire_key(entry["url"]) else entry["url"]
+    return urllib.parse.unquote(urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1]).replace("+", " ")

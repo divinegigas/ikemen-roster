@@ -19,7 +19,7 @@ def main():
     args = parser.parse_args()
     engine = Engine(args.folder)
     manager = Manager(engine)
-    entries = {e["id"]: e for e in catalog.load()}
+    entries = {e["id"]: e for e in catalog.load()["characters"]}
 
     def progress(done, total):
         if sys.stderr.isatty():

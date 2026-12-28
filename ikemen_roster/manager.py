@@ -7,7 +7,7 @@ import time
 import uuid
 
 from . import archive, characters, grid, net, selectdef, sources
-from .errors import RosterError
+from .errors import DownloadError, RosterError, Unreachable
 
 
 def file_hash(path):
@@ -26,6 +26,32 @@ class Manager:
         return {k: v for k, v in state.items()
                 if any(os.path.isdir(os.path.join(self.engine.chars_dir, c["folder"])) for c in v["chars"])}
 
+    def local(self):
+        """Characters in the roster that this app didn't download: [{folder, def_path, name, author}]."""
+        ours = {c["folder"].lower() for r in self.engine.state()["characters"].values() for c in r["chars"]}
+        listed = {}
+        for line in selectdef.entries(self.engine.select_def):
+            name = line.split(",", 1)[0].strip().replace("\\", "/")
+            folder = name.split("/", 1)[0]
+            if name.lower().endswith(".zip") or folder.lower() in ours or folder.lower() in listed:
+                continue
+            wanted = name if name.lower().endswith(".def") else f"{name}/{name.rsplit('/', 1)[-1]}.def"
+            path = characters.find_file(self.engine.chars_dir, wanted)
+            found = path and characters.read_character(path)
+            if found:
+                listed[folder.lower()] = {"folder": folder, "def_path": path, "name": found.name,
+                                          "author": found.author}
+        return list(listed.values())
+
+    @staticmethod
+    def has_update(entry, record):
+        """Is the creator's file different from the one that was installed?"""
+        if entry.get("sha256") and record.get("sha256"):
+            return entry["sha256"].lower() != record["sha256"].lower()
+        if entry.get("size") and record.get("size") and entry["size"] != record["size"]:
+            return True
+        return bool(entry.get("modified") and record.get("modified") and entry["modified"] > record["modified"])
+
     def _work_folder(self):
         folder = os.path.join(self.engine.folder, ".roster-tmp", uuid.uuid4().hex)
         os.makedirs(folder)
@@ -37,7 +63,13 @@ class Manager:
         work = self._work_folder()
         try:
             url, size, sha256 = sources.resolve(entry)
-            path = net.download(url, os.path.join(work, "download"), progress, cancelled, sha256, size)
+            try:
+                path = net.download(url, os.path.join(work, "download"), progress, cancelled, sha256, size)
+            except Unreachable as e:
+                if url == entry["url"]:
+                    raise
+                # the file page just answered, so the player is online and a browser may do better
+                raise DownloadError("MediaFire's file server didn't answer. Retry, or use your browser.") from e
             return self._install(path, work, entry["id"], entry, cancelled)
         finally:
             shutil.rmtree(work, ignore_errors=True)
@@ -94,6 +126,13 @@ class Manager:
     def _delete(self, folder):
         selectdef.remove(self.engine.select_def, folder)
         shutil.rmtree(os.path.join(self.engine.chars_dir, folder), ignore_errors=True)
+
+    def remove_folder(self, folder):
+        """Remove a character this app didn't install."""
+        if folder in ("", ".", "..") or "/" in folder:
+            raise RosterError("That isn't a character folder.")
+        with self.lock:
+            self._delete(folder)
 
     def remove(self, key):
         with self.lock:
