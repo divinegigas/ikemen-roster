@@ -1,0 +1,274 @@
+import http.server
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import zipfile
+from functools import partial
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from ikemen_roster import archive, characters, engine, env, grid, manager, net, selectdef, sources  # noqa: E402
+from ikemen_roster.errors import RosterError  # noqa: E402
+
+SELECT = ("; help text mentioning [Characters]\r\n[Characters]\r\n ;kfm, stages/a.def\r\nkfm, stages/kfm.def\r\n"
+          "Caf\xe9, order=2\r\nrandomselect\r\n\r\n;-----\r\n[ExtraStages]\r\nstages/kfm.def\r\n")
+SYSTEM = ("[Info]\nname=x\n[Select Info]\nrows = 2\ncolumns = 3 ;c\npos = 1,1\ncell.size = 24,24\ncell.spacing = 4\n"
+          "cell.bg.scale = .25,.25\ncell.*-0.scale = 0.3,0.3\n[VS Screen]\nrows = 9\n")
+
+
+def make_char(folder, stem="Ryu", name="Ryu", sprite="Ryu.SFF"):
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, stem + ".def"), "w") as f:
+        f.write(f'[Info]\nname = "{name}" ; c\nauthor = "Me"\n[Files]\ncmd = ryu.cmd\ncns = ryu.cns\n'
+                f"sprite = {sprite}\nanim = ryu.air\n")
+    for n in ("ryu.cmd", "RYU.CNS", "ryu.sff", "ryu.air"):
+        open(os.path.join(folder, n), "w").close()
+    with open(os.path.join(folder, "intro.def"), "w") as f:
+        f.write("[SceneDef]\nspr = intro.sff\n")
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.dir = t.name
+
+    def p(self, *parts):
+        return os.path.join(self.dir, *parts)
+
+    def write(self, name, data):
+        os.makedirs(os.path.dirname(self.p(name)), exist_ok=True)
+        with open(self.p(name), "wb") as f:
+            f.write(data if isinstance(data, bytes) else data.encode("latin-1"))
+        return self.p(name)
+
+
+class SelectDef(Case):
+    def test_add_remove_round_trip(self):
+        path = self.write("select.def", SELECT)
+        self.assertTrue(selectdef.add(path, "Ryu/Ryu.def", "order=0"))
+        self.assertFalse(selectdef.add(path, "ryu"))
+        data = open(path, "rb").read()
+        self.assertIn(b"randomselect\r\nRyu/Ryu.def, order=0\r\n\r\n;-----", data)
+        self.assertIn(b"Caf\xe9, order=2", data)
+        self.assertEqual(selectdef.slots_used(path), 4)
+        self.assertEqual(selectdef.remove(path, "ryu"), ["Ryu/Ryu.def, order=0"])
+        self.assertEqual(open(path, "rb").read(), SELECT.encode("latin-1"))
+        self.assertEqual(len(os.listdir(self.p("select-backups"))), 2)
+
+    def test_remove_leaves_similar_names(self):
+        path = self.write("select.def", "[Characters]\nryu2\nryu\nryu/evil.def\n")
+        selectdef.remove(path, "ryu")
+        self.assertEqual(selectdef.entries(path), ["ryu2"])
+
+    def test_empty_section_and_groups(self):
+        path = self.write("select.def", "[Characters]\n;-----\n[ExtraStages]\n")
+        selectdef.add(path, "a/a.def")
+        self.assertEqual(open(path).read(), "[Characters]\na/a.def\n;-----\n[ExtraStages]\n")
+        path = self.write("s2.def", "[Characters]\nslot = {\na\nb\n}\nc, exclude=1\nd\n")
+        self.assertEqual(selectdef.slots_used(path), 2)
+
+
+class Archives(Case):
+    def pack(self, name):
+        make_char(self.p("src", "Ryu"))
+        subprocess.run([archive.seven_zip(), "a", "-bd", self.p(name), self.p("src", "Ryu")],
+                       check=True, stdout=subprocess.DEVNULL)
+        return self.p(name)
+
+    def test_zip_and_7z(self):
+        for kind in ("zip", "7z"):
+            archive.extract(self.pack("r." + kind), self.p(kind))
+            found = characters.find_characters(self.p(kind))
+            self.assertEqual([(c.name, c.author) for c in found], [("Ryu", "Me")])
+            self.assertEqual(characters.install(found[0], self.p("chars" + kind)), ("Ryu", "Ryu/Ryu.def"))
+            self.assertTrue(os.path.isfile(self.p("chars" + kind, "Ryu", "Ryu.def")))
+
+    def test_refuses_escapes_and_links(self):
+        for name in ("../evil.txt", "/etc/evil", "a/../../evil"):
+            with zipfile.ZipFile(self.p("bad.zip"), "w") as z:
+                z.writestr(name, "x")
+            with self.assertRaisesRegex(RosterError, "unsafe"):
+                archive.extract(self.p("bad.zip"), self.p("out"))
+        info = zipfile.ZipInfo("link")
+        info.create_system, info.external_attr = 3, 0o120777 << 16
+        with zipfile.ZipFile(self.p("link.zip"), "w") as z:
+            z.writestr(info, "/etc/passwd")
+        with self.assertRaises(RosterError):
+            archive.extract(self.p("link.zip"), self.p("out2"))
+
+    def test_password_and_garbage(self):
+        make_char(self.p("src", "Ryu"))
+        self.write("src/Ryu/ryu.sff", "data")
+        for kind in ("zip", "7z"):
+            subprocess.run([archive.seven_zip(), "a", "-psecret", self.p("pw." + kind), self.p("src", "Ryu")],
+                           check=True, stdout=subprocess.DEVNULL)
+            with self.assertRaisesRegex(RosterError, "password"):
+                archive.extract(self.p("pw." + kind), self.p("o" + kind))
+        with self.assertRaisesRegex(RosterError, "damaged"):
+            archive.listing(self.write("x.rar", "not a rar"))
+
+
+class Characters(Case):
+    def test_prefers_def_named_after_folder(self):
+        make_char(self.p("x", "Ryu"))
+        make_char(self.p("x", "Ryu"), stem="A-alt", name="Alt")
+        self.assertEqual(characters.find_characters(self.p("x"))[0].name, "Ryu")
+
+    def test_missing_files_and_no_character(self):
+        make_char(self.p("x", "Ryu"), sprite="gone.sff")
+        with self.assertRaisesRegex(RosterError, "gone.sff"):
+            characters.find_characters(self.p("x"))
+        os.makedirs(self.p("y"))
+        with self.assertRaisesRegex(RosterError, "no character"):
+            characters.find_characters(self.p("y"))
+
+    def test_awkward_names_and_replace(self):
+        make_char(self.p("x"), stem="Ryu, the [best]; 龍")
+        c = characters.find_characters(self.p("x"))[0]
+        folder, entry = characters.install(c, self.p("chars"))
+        self.assertNotRegex(entry, r"[,;\[\]]")
+        self.assertTrue(os.path.isfile(self.p("chars", entry)))
+        self.write(f"chars/{folder}/stale.txt", "x")
+        characters.install(c, self.p("chars"), folder)
+        self.assertFalse(os.path.exists(self.p("chars", folder, "stale.txt")))
+        self.assertEqual(os.listdir(self.p("chars")), [folder])
+
+
+class EngineTests(Case):
+    def zip(self, name, files):
+        with zipfile.ZipFile(self.p(name), "w") as z:
+            for k, v in files.items():
+                z.writestr(k, v)
+        return self.p(name)
+
+    def test_update_keeps_player_files(self):
+        e = engine.Engine(self.p("game"))
+        base = {engine.BINARY: "v1", "Ikemen_GO.command": "c", "data/select.def": "[Characters]\nkfm\n",
+                "data/ikemen1/system.def": SYSTEM, "chars/kfm/kfm.def": "stock", "stages/a.def": "stock"}
+        e.install_zip(self.zip("1.zip", base), "1.0.0")
+        self.assertTrue(os.access(self.p("game", "Ikemen_GO.command"), os.X_OK))
+        self.assertTrue(os.access(e.binary, os.X_OK))
+        self.write("game/chars/kfm/kfm.def", "mine")
+        self.write("game/save/config.ini", "mine")
+        self.write("game/data/select.def", "[Characters]\nkfm\nryu\n")
+        os.remove(self.p("game", "stages", "a.def"))
+        e.install_zip(self.zip("2.zip", {**base, engine.BINARY: "v2", "save/config.ini": "stock"}), "1.1.0")
+        read = lambda *n: open(self.p("game", *n)).read()  # noqa: E731
+        self.assertEqual(read(engine.BINARY), "v2")
+        self.assertEqual(read("chars", "kfm", "kfm.def"), "mine")
+        self.assertEqual(read("save", "config.ini"), "mine")
+        self.assertIn("ryu", read("data", "select.def"))
+        self.assertFalse(os.path.exists(self.p("game", "stages", "a.def")))
+        self.assertEqual(e.version, "1.1.0")
+        self.assertEqual(read(".roster-backup", engine.BINARY), "v1")
+
+    def test_grid_grows_and_survives_update(self):
+        e = engine.Engine(self.p("game"))
+        files = {engine.BINARY: "v1", "data/select.def": "[Characters]\n" + "".join(f"c{i}\n" for i in range(200)),
+                 "data/ikemen1/system.def": SYSTEM}
+        e.install_zip(self.zip("1.zip", files), "1.0.0")
+        path = self.p("game", grid.STOCK)
+        self.assertGreaterEqual(grid.capacity(path), 200)
+        text = open(path).read()
+        self.assertIn("\n;cell.*-0.scale", text)
+        self.assertIn("[VS Screen]\nrows = 9", text)
+        self.assertEqual(open(path + ".roster-original").read(), SYSTEM)
+        e.install_zip(self.zip("2.zip", files), "1.0.1")
+        self.assertGreaterEqual(grid.capacity(path), 200)
+        self.assertIsNone(grid.fit(e))
+
+
+class ManagerTests(Case):
+    def setUp(self):
+        super().setUp()
+        self.engine = engine.Engine(self.p("game"))
+        self.write("game/" + engine.BINARY, "x")
+        self.write("game/data/select.def", "[Characters]\nkfm\n")
+        os.makedirs(self.engine.chars_dir)
+        self.manager = manager.Manager(self.engine)
+
+    def pack(self, archive_name, **kw):
+        make_char(self.p(archive_name, "Ryu"), **kw)
+        subprocess.run([archive.seven_zip(), "a", "-bd", self.p(archive_name + ".7z"), self.p(archive_name, "Ryu")],
+                       check=True, stdout=subprocess.DEVNULL)
+        return self.p(archive_name + ".7z")
+
+    def test_two_ryus_update_and_remove(self):
+        one = {"id": "a/ryu", "creator": "A"}
+        two = {"id": "b/ryu", "creator": "B", "bonus": True}
+        self.manager.install_archive(self.pack("one"), one)
+        self.manager.install_archive(self.pack("two"), two)
+        self.assertEqual(selectdef.entries(self.engine.select_def), [
+            "kfm", "Ryu/Ryu.def", "Ryu (B)/Ryu.def, bonus=1, order=0, ordersurvival=0"])
+        self.manager.install_archive(self.pack("three", name="Ryu v2"), one)
+        self.assertEqual(self.manager.installed()["a/ryu"]["chars"][0]["name"], "Ryu v2")
+        self.assertEqual(sorted(os.listdir(self.engine.chars_dir)), ["Ryu", "Ryu (B)"])
+        self.manager.remove("a/ryu")
+        self.assertEqual(os.listdir(self.engine.chars_dir), ["Ryu (B)"])
+        self.assertEqual(len(selectdef.entries(self.engine.select_def)), 2)
+        self.assertEqual(os.listdir(self.p("game", ".roster-tmp")), [])
+
+
+class MediaFire(unittest.TestCase):
+    def test_links(self):
+        for url in ("https://www.mediafire.com/file/abc123def456ghi/x.zip/file", "http://www.mediafire.com/?abc123def456ghi",
+                    "https://www.mediafire.com/download/abc123def456ghi"):
+            self.assertEqual(sources.mediafire_key(url), "abc123def456ghi")
+        self.assertIsNone(sources.mediafire_key("https://example.com/file/abc123def456ghi"))
+        link = "https://download1.mediafire.com/a/b/x.zip"
+        self.assertEqual(sources.mediafire_button(f'<a class="x" href="{link}" id="downloadButton">'), link)
+        self.assertEqual(sources.mediafire_button(
+            '<a href="javascript:void(0)" id="downloadButton" data-scrambled-url="'
+            'aHR0cHM6Ly9kb3dubG9hZDEubWVkaWFmaXJlLmNvbS9hL2IveC56aXA=">'), link)
+        self.assertIsNone(sources.mediafire_button('<a href="https://evil.example/x" id="downloadButton">'))
+
+
+class Network(Case):
+    def setUp(self):
+        super().setUp()
+        handler = partial(http.server.SimpleHTTPRequestHandler, directory=self.dir)
+        handler.func.log_message = lambda *a: None
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.url = f"http://127.0.0.1:{self.server.server_port}/"
+
+    def test_release_choice(self):
+        def r(tag, pre=False, asset=None):
+            return {"tag_name": tag, "prerelease": pre, "assets": [
+                {"name": asset or f"Ikemen_GO-{tag}-linux.zip", "browser_download_url": "u" + tag, "size": 5,
+                 "digest": "sha256:ab"}]}
+        self.write("r.json", json.dumps([r("nightly", True), r("v1.2.0-rc.1", True), r("v1.0.0"), r("v1.1.0"),
+                                         r("v0.99.0"), r("v1.3.0", asset="Ikemen_GO-v1.3.0-windows.zip")]))
+        found = engine.latest_release(self.url + "r.json")
+        self.assertEqual((found.version, found.url, found.sha256), ("1.1.0", "uv1.1.0", "ab"))
+        self.write("r.json", json.dumps([r("v0.99.0")]))
+        with self.assertRaises(RosterError):
+            engine.latest_release(self.url + "r.json")
+
+    def test_download_checks(self):
+        self.write("a b.zip", b"hello")
+        path = net.download(self.url + "a b.zip", self.p("dl"),
+                            sha256="2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+        self.assertEqual(os.path.basename(path), "a b.zip")
+        with self.assertRaisesRegex(RosterError, "checksum"):
+            net.download(self.url + "a b.zip", self.p("dl2"), sha256="00")
+        self.assertEqual(os.listdir(self.p("dl2")), [])
+        self.write("page.html", "<html>")
+        with self.assertRaisesRegex(RosterError, "web page"):
+            net.download(self.url + "page.html", self.p("dl3"))
+        with self.assertRaisesRegex(RosterError, "no longer exists"):
+            net.download(self.url + "nope", self.p("dl4"))
+
+    def test_clean_env(self):
+        self.assertEqual(env.clean_env({"LD_LIBRARY_PATH": "/tmp/.mount", "LD_LIBRARY_PATH_ORIG": "/mine", "A": "1"}),
+                         {"LD_LIBRARY_PATH": "/mine", "A": "1"})
+
+
+if __name__ == "__main__":
+    unittest.main()

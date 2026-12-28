@@ -1,0 +1,57 @@
+{
+ "format": 1,
+ "characters": [
+  {
+   "id": "pots/guy",
+   "name": "Guy",
+   "creator": "PotS",
+   "game": "Street Fighter",
+   "style": "Custom",
+   "engine": "Ikemen GO 1.0",
+   "size": 5360581,
+   "sha256": "962f24b335d21fd029783c04f7a7f4d3728fb9cb3141a7aa260e05d87a22f32f",
+   "modified": "2026-09-13",
+   "page": "https://network.mugenguild.com/pots/chars.html",
+   "url": "https://www.mediafire.com/file/cxf80lgrys5zp83/guy_pots.zip/file"
+  },
+  {
+   "id": "pots/cammy",
+   "name": "Cammy",
+   "creator": "PotS",
+   "game": "Street Fighter",
+   "style": "Custom",
+   "engine": "Ikemen GO 1.0",
+   "size": 5935388,
+   "sha256": "a135cf54f354c1ccf6df848deb095db1d8192297295e81ce923c7028bbf44b7a",
+   "modified": "2026-09-13",
+   "page": "https://network.mugenguild.com/pots/chars.html",
+   "url": "https://www.mediafire.com/file/8778o0bwml81ugy/cammy_pots.zip/file"
+  },
+  {
+   "id": "jmorphman/kim",
+   "name": "Kim Kaphwan",
+   "creator": "Jmorphman",
+   "game": "SNK / KOF",
+   "style": "PotS style",
+   "engine": "MUGEN 1.0",
+   "size": 5087080,
+   "sha256": "efc89bca6bbcb9b92d8d0c312f7b0dc2616d78d2ae0553fe7273b781adcdedb3",
+   "modified": "2024-02-26",
+   "page": "https://network.mugenguild.com/jmorphman/characters/kim-kaphwan",
+   "url": "https://network.mugenguild.com/jmorphman/wp-content/uploads/characters/Kim.7z"
+  },
+  {
+   "id": "jmorphman/king",
+   "name": "King",
+   "creator": "Jmorphman",
+   "game": "SNK / KOF",
+   "style": "PotS style",
+   "engine": "MUGEN 1.0",
+   "size": 4630687,
+   "sha256": "673d85978712f70d63ebb0b387f7e4a045cfadaf9e9c44ea1c5903965b40b74e",
+   "modified": "2024-02-26",
+   "page": "https://network.mugenguild.com/jmorphman/characters/king",
+   "url": "https://network.mugenguild.com/jmorphman/wp-content/uploads/characters/King.7z"
+  }
+ ]
+}
