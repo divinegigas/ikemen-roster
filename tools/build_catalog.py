@@ -380,7 +380,8 @@ def main():
             unique.append(e)
         seen.add(e["sha256"])
     unique.sort(key=lambda e: (e["name"].lower(), e["creator"].lower()))
-    catalog = {"format": 1, "built": datetime.date.today().isoformat(), "bundles": bundles(unique), "characters": unique}
+    built = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M")  # the app prefers the newest
+    catalog = {"format": 1, "built": built, "bundles": bundles(unique), "characters": unique}
     with open(OUT, "w", encoding="utf-8") as f:
         json.dump(catalog, f, indent=1, ensure_ascii=False)
         f.write("\n")

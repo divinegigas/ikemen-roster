@@ -1,3 +1,4 @@
+import hashlib
 import http.server
 import json
 import os
@@ -11,7 +12,7 @@ import zipfile
 from functools import partial
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from ikemen_roster import archive, characters, downloads, engine, env, grid, manager, net, portrait, selectdef, sources  # noqa: E402
+from ikemen_roster import archive, catalog, characters, downloads, engine, env, grid, manager, net, portrait, selectdef, sources, updates  # noqa: E402
 from ikemen_roster.errors import RosterError  # noqa: E402
 
 SELECT = ("; help text mentioning [Characters]\r\n[Characters]\r\n ;kfm, stages/a.def\r\nkfm, stages/kfm.def\r\n"
@@ -365,6 +366,146 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(found, {"https://x.org/p/a.rar": "A", "https://x.org/p/b.rar": "B",
                                  "https://x.org/p/c%20d.rar": "C", "https://x.org/p/e.rar": "",
                                  "https://x.org/p/f.htm": "F"})
+
+
+class Served(Case):
+    """Tests that talk to a small web server standing in for GitHub."""
+
+    def setUp(self):
+        super().setUp()
+        self.pages, self.asked = {}, []
+        test = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                test.asked.append(self.path)
+                page = test.pages.get(self.path.split("?")[0])
+                tag = '"%s"' % (hash(page) % 10**8)
+                if page is None:
+                    self.send_error(404)
+                elif self.headers["If-None-Match"] == tag:
+                    self.send_response(304)
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.send_header("ETag", tag)
+                    self.send_header("Content-Length", str(len(page)))
+                    self.end_headers()
+                    self.wfile.write(page)
+
+            def log_message(self, *args):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.base = f"http://127.0.0.1:{server.server_port}"
+        for name, value in (("IKEMEN_ROSTER_SERVER", self.base), ("XDG_CACHE_HOME", self.p("cache"))):
+            old = os.environ.get(name)
+            os.environ[name] = value
+            self.addCleanup(lambda n=name, o=old: os.environ.pop(n) if o is None else os.environ.update({n: o}))
+
+
+class AppUpdates(Served):
+    RELEASES = "/repos/divinegigas/ikemen-roster/releases"
+
+    def program(self, version):
+        return f"#!/bin/sh\necho Ikemen Roster {version}\n".encode()
+
+    def publish(self, version, content=None, digest=None, **more):
+        content = content or self.program(version)
+        self.pages["/new"] = content
+        sha = digest if digest is not None else "sha256:" + hashlib.sha256(content).hexdigest()
+        asset = {"name": updates.ASSET, "browser_download_url": self.base + "/new", "size": len(content), "digest": sha}
+        self.pages[self.RELEASES] = json.dumps([
+            {"tag_name": "v" + version, "assets": [asset], **more},
+            {"tag_name": "v1.0.0", "assets": [asset]}, {"tag_name": "nightly", "assets": [asset]}]).encode()
+
+    def setUp(self):
+        super().setUp()
+        self.app = self.write("my apps/Roster.AppImage", self.program("1.0.0"))
+        os.chmod(self.app, 0o755)
+
+    def tree(self):
+        return sorted(os.listdir(os.path.dirname(self.app)))
+
+    def test_versions(self):
+        self.assertTrue(updates.newer("1.10.0", "1.9.9"))
+        self.assertFalse(updates.newer("1.0.0", "1.0.0"))
+        self.assertFalse(updates.newer("nightly", "1.0.0"))
+        self.publish("2.0.0", prerelease=True)
+        self.assertEqual(updates.latest().version, "1.0.0")
+        self.pages[self.RELEASES] = b"[]"
+        self.assertIsNone(updates.latest())
+
+    def test_update_and_roll_back(self):
+        self.publish("1.2.0")
+        updates.install(updates.latest(), self.app)
+        self.assertEqual(updates.version_of(self.app), "1.2.0")
+        self.assertEqual(updates.version_of(updates.previous(self.app)), "1.0.0")
+        self.assertEqual(self.tree(), ["Roster.AppImage", "Roster.previous.AppImage"])
+        updates.roll_back(self.app)
+        self.assertEqual(updates.version_of(self.app), "1.0.0")
+        self.assertEqual(updates.version_of(updates.previous(self.app)), "1.2.0")
+        self.assertEqual(self.tree(), ["Roster.AppImage", "Roster.previous.AppImage"])
+
+    def refused(self, words):
+        with self.assertRaises(RosterError) as e:
+            updates.install(updates.latest(), self.app)
+        self.assertIn(words, str(e.exception))
+        self.assertEqual(updates.version_of(self.app), "1.0.0")
+        self.assertEqual(self.tree(), ["Roster.AppImage"])
+
+    def test_bad_updates_change_nothing(self):
+        self.publish("1.2.0", digest="sha256:" + "0" * 64)
+        self.refused("checksum")
+        self.publish("1.2.0", digest="")
+        self.refused("without a checksum")
+        self.publish("1.2.0", content=b"#!/bin/sh\nexit 1\n")
+        self.refused("doesn't start")
+
+    def test_not_an_appimage(self):
+        self.assertIsNone(updates.running())
+
+
+class RosterUpdates(Served):
+    PATH = "/divinegigas/ikemen-roster/main/catalog.json"
+
+    def publish(self, built="9999-01-01", **change):
+        entry = {"id": "x/new", "name": "New", "creator": "Me", "game": "Test", "page": "https://x.org", "size": 1,
+                 "url": "https://x.org/new.zip", **change}
+        self.pages[self.PATH] = json.dumps({"format": 1, "built": built, "characters": [entry], "bundles": []}).encode()
+
+    def test_fetch_cache_and_offline(self):
+        shipped = len(catalog.load()["characters"])
+        self.publish()
+        self.assertEqual(catalog.fetch()["characters"][0]["id"], "x/new")
+        self.assertIsNone(catalog.fetch())  # unchanged, so not sent again
+        os.environ["IKEMEN_ROSTER_SERVER"] = "http://127.0.0.1:9"
+        with self.assertRaises(RosterError):
+            catalog.fetch()
+        self.assertEqual(len(catalog.load()["characters"]), 1)  # the cached copy
+        with open(catalog.cache_path(), "w") as f:
+            f.write("{broken")
+        self.assertEqual(len(catalog.load()["characters"]), shipped)
+
+    def test_bad_lists_are_ignored(self):
+        self.publish(name="Good")
+        catalog.fetch()
+        for bad in ({"url": "http://x.org/a.zip"}, {"url": "file:///etc/passwd"}, {"size": "big"}, {"name": None}):
+            self.publish(**bad)
+            with self.assertRaises(RosterError):
+                catalog.fetch()
+        for page in (b"<html>", b"[]", b'{"format": 2, "characters": [1]}', b'{"format": 1, "characters": []}'):
+            self.pages[self.PATH] = page
+            with self.assertRaises(RosterError):
+                catalog.fetch()
+        self.assertEqual(catalog.load()["characters"][0]["name"], "Good")
+
+    def test_older_cache_loses_to_newer_app(self):
+        self.publish(built="2000-01-01")
+        catalog.fetch()
+        self.assertGreater(len(catalog.load()["characters"]), 1)
 
 
 if __name__ == "__main__":

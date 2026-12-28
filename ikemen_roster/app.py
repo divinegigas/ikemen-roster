@@ -9,9 +9,9 @@ from PySide6.QtCore import (Property, QAbstractListModel, QByteArray, QModelInde
 from PySide6.QtGui import QFontDatabase, QGuiApplication
 from PySide6.QtQml import QQmlApplicationEngine
 
-from . import catalog, downloads, env, portrait, settings, sources
-from .engine import Engine, latest_release
-from .errors import Cancelled, DownloadError, RosterError
+from . import __version__, catalog, downloads, env, portrait, settings, sources, updates
+from .engine import Engine, Release, latest_release
+from .errors import Cancelled, DownloadError, RosterError, Unreachable
 from .gamepad import Gamepads
 from .manager import Manager
 
@@ -79,6 +79,7 @@ class Backend(QObject):
     _update = Signal(str, dict)  # these three cross from worker threads to the window's thread
     _done = Signal(str, bool)
     _portrait = Signal(str, str)
+    _checked = Signal(str, object)
 
     def __init__(self, options=None):
         super().__init__()
@@ -90,14 +91,22 @@ class Backend(QObject):
         self.all_creators = False
         self._sidebar = None
         self.ticked, self.jobs, self.cancels, self.watches, self.portraits = set(), {}, {}, {}, {}
+        self.game = None
+        self.app_file = updates.running()
+        self.news = {}  # check name -> what it found, or the error that stopped it
+        self.checking = set()
+        self.older = None  # version kept from before the last app update
+        self.restart_ready = False
         self.waiting = []  # characters picked before the engine was installed
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(PARALLEL_DOWNLOADS)
         self.portrait_pool = QThreadPool(self)
         self.portrait_pool.setMaxThreadCount(1)
+        self.check_pool = QThreadPool(self)
         self._update.connect(self._apply)
         self._done.connect(self._finished)
         self._portrait.connect(self._got_portrait)
+        self._checked.connect(self._got_check)
         self.changed.connect(self._forget_sidebar)  # connected first, so it runs before the window reads it
         self.watch_timer = QTimer(self)
         self.watch_timer.timeout.connect(self._check_downloads)
@@ -161,7 +170,8 @@ class Backend(QObject):
                     sizeText=(f"{e['count']} characters, " if e.get("count", 1) > 1 else "") + megabytes(e.get("size") or 0),
                     portrait=self.portraits.get(k, "") if k in self.records else "")
                 for k, e in self.entries.items()]
-        rows += [row(k, name=r["chars"][0]["name"], creator=r["chars"][0]["author"] or "Unknown", game="Added by you",
+        rows += [row(k, name=r["chars"][0]["name"], creator=r["chars"][0]["author"] or "Unknown",
+                     game="Added by you" if k.startswith("file:") else "No longer listed",
                      local=True, sizeText=megabytes(r.get("size") or 0))
                  for k, r in self.records.items() if k not in self.entries]
         rows += [row(k, name=c["name"], creator=c["author"] or "Unknown", game="Already in your game", local=True,
@@ -353,7 +363,12 @@ class Backend(QObject):
                     self._install(k)
                 else:
                     self._apply(k, {"text": "The engine didn't install. Fix that first, then retry.", "error": True})
-        elif self.jobs[key].get("browser") and not self.watches:
+        elif key == "app":
+            self.restart_ready = self.restart_ready or ok
+            if ok:
+                self._ask_older()
+            self._refresh()
+        elif self.jobs[key].get("browser") and key in self.entries and not self.watches:
             self.useBrowser(key)
 
     @Property("QVariantList", notify=changed)
@@ -361,7 +376,8 @@ class Backend(QObject):
         rows = []
         for key, job in reversed(self.jobs.items()):
             entry = self.entries.get(key)
-            name = "Ikemen GO" if key == "engine" else entry["name"] if entry else os.path.basename(key[5:])
+            name = {"engine": "Ikemen GO", "app": "Ikemen Roster"}.get(key) or \
+                (entry["name"] if entry else os.path.basename(key[5:]))
             rows.append({**IDLE, **job, "key": key, "name": name, "web": entry is not None,
                          "finished": not (job["busy"] or job["error"] or job["watching"])})
         return rows
@@ -384,6 +400,8 @@ class Backend(QObject):
     def retry(self, key):
         if key == "engine":
             self.installEngine()
+        elif key == "app":
+            self.updateApp()
         elif key.startswith("file:"):
             self.jobs.pop(key, None)
             self._refresh()
@@ -398,6 +416,10 @@ class Backend(QObject):
 
     @Slot()
     def installEngine(self):
+        if self.game and self.game.poll() is None:
+            self.toast.emit("Close Ikemen GO first, then update it.")
+            return
+
         def work(progress, cancelled):
             release = latest_release()
             self.engine.install(release, progress, cancelled)
@@ -427,6 +449,111 @@ class Backend(QObject):
         self.clearFilters()
         self.trouble.emit(f"{name} is damaged and stops Ikemen GO from opening. Close the game's error window, "
                           "remove this character, then press Play again.", key)
+
+    # -- updates: looked for on launch, installed only when the player says so ----------
+    @Slot()
+    def checkUpdates(self):
+        if self.checking:
+            return
+        self._ask_older()
+        for name, look in (("app", updates.latest), ("engine", latest_release), ("roster", catalog.fetch)):
+            self.checking.add(name)
+
+            def run(name=name, look=look):
+                try:
+                    found = look()
+                except RosterError as e:
+                    found = e
+                except Exception as e:  # a surprising reply mustn't leave the check spinning
+                    found = RosterError(f"Something unexpected went wrong ({e}).")
+                self._checked.emit(name, found)
+            self.check_pool.start(run)
+        self._refresh()
+
+    def _ask_older(self):
+        kept = self.app_file and updates.previous(self.app_file)
+        if kept and os.path.isfile(kept):
+            self.check_pool.start(lambda: self._checked.emit("older", updates.version_of(kept)))
+
+    @Slot(str, object)
+    def _got_check(self, name, found):
+        self.checking.discard(name)
+        if name == "older":
+            self.older = found
+        else:
+            self.news[name] = found
+        if name == "roster" and isinstance(found, dict):
+            self._use_catalog(found)
+        self._refresh()
+
+    def _use_catalog(self, found):
+        fresh = [e for e in found["characters"] if e["id"] not in self.entries]
+        self.catalog = found
+        self.entries = {e["id"]: e for e in found["characters"]}
+        self._reload()
+        shown = sum(1 for e in fresh if self.settings["show_adult"] or not e.get("adult"))
+        if shown:
+            self.toast.emit("1 new character is in the roster." if shown == 1 else
+                            f"{shown} new characters are in the roster.")
+
+    @Property("QVariantMap", notify=changed)
+    def updateInfo(self):
+        app, engine = self.news.get("app"), self.news.get("engine")
+        app = app if isinstance(app, updates.Release) and updates.newer(app.version, __version__) else None
+        engine = engine if isinstance(engine, Release) and updates.newer(engine.version, self.engine_version) else None
+        characters = sum(r["update"] for r in self.rows)
+        failed = [n for n in ("app", "engine", "roster") if isinstance(self.news.get(n), RosterError)]
+        count = (1 if app and not self.restart_ready else 0) + bool(engine) + characters
+        if self.checking:
+            status = "Checking for updates."
+        elif failed:
+            what = {"app": "this app", "engine": "Ikemen GO", "roster": "the character list"}
+            names = [what[n] for n in failed]
+            offline = any(isinstance(self.news[n], Unreachable) for n in failed)
+            status = "Couldn't check " + ", ".join(names[:-1]) + (" or " if names[:-1] else "") + names[-1] + \
+                     " for updates. Everything you have still works. " + \
+                     ("Check your internet connection, then try again." if offline else "Try again later.")
+        else:
+            status = "" if count or self.restart_ready else "Everything is up to date."
+        return {"count": count, "checking": bool(self.checking), "status": status, "version": __version__,
+                "app": app.version if app else "", "appJob": {**IDLE, **self.jobs.get("app", {})},
+                "canInstallApp": bool(self.app_file), "restart": self.restart_ready,
+                "older": self.older if self.older and self.older != __version__ and not self.restart_ready else "",
+                "engine": engine.version if engine else "", "characters": characters,
+                "busy": any(j["busy"] for j in self.jobs.values())}
+
+    @Slot()
+    def updateApp(self):
+        release = self.news.get("app")
+        if not isinstance(release, updates.Release):
+            return
+        if not self.app_file:  # run from source: there's no AppImage to replace
+            env.open_in_browser(f"https://github.com/{updates.REPO}/releases/latest")
+            return
+
+        def work(progress, cancelled):
+            updates.install(release, self.app_file, progress, cancelled)
+            return f"Version {release.version} is ready. Restart the app to use it."
+        self._start("app", work)
+
+    @Slot()
+    def rollBack(self):
+        try:
+            updates.roll_back(self.app_file)
+        except RosterError as e:
+            self.toast.emit(str(e))
+            return
+        self.restart_ready = True
+        self.toast.emit(f"Version {self.older} is back. Restart the app to use it.")
+        self._refresh()
+
+    @Slot()
+    def restart(self):
+        if any(j["busy"] for j in self.jobs.values()):
+            self.toast.emit("Wait for the downloads to finish, then restart.")
+            return
+        updates.restart(self.app_file)
+        QGuiApplication.quit()
 
     # -- characters ------------------------------------------------------------------
     @Slot()
@@ -546,6 +673,7 @@ class Backend(QObject):
         for cancel in self.cancels.values():
             cancel.set()
         self.pool.waitForDone()
+        self.check_pool.waitForDone(3000)  # a check may be stuck on a dead network; don't hold the player up
         self.portrait_pool.clear()
         self.portrait_pool.waitForDone()
 
@@ -570,6 +698,7 @@ def main():
     engine = load_window(backend)
     if not engine.rootObjects():
         return 1
+    QTimer.singleShot(0, backend.checkUpdates)
     pads = Gamepads(engine.rootObjects()[0])  # noqa: F841
     code = app.exec()
     backend.shut_down()

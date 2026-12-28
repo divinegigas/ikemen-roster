@@ -7,7 +7,7 @@ import subprocess
 _BUNDLE_VARS = (
     "LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH", "QT_PLUGIN_PATH",
     "QT_QPA_PLATFORM_PLUGIN_PATH", "QML2_IMPORT_PATH", "QML_IMPORT_PATH", "GIO_MODULE_DIR",
-    "SSL_CERT_FILE", "SSL_CERT_DIR", "APPDIR", "APPIMAGE", "ARGV0", "OWD",
+    "APPDIR", "APPIMAGE", "ARGV0", "OWD",
 )
 
 
@@ -18,6 +18,8 @@ def clean_env(base=None):
         env.pop(name, None)
         if original:
             env[name] = original
+    for name in [n for n in env if n.startswith("_PYI_")]:
+        del env[name]  # how a PyInstaller program finds its own files; a restarted app must not see the old ones
     return env
 
 

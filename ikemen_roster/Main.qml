@@ -22,6 +22,7 @@ ApplicationWindow {
     readonly property string display: "Barlow Condensed"
     readonly property var engine: backend.engineInfo
     readonly property var summary: backend.summary
+    readonly property var updates: backend.updateInfo
 
     property string focusedKey: ""
     property var focused: ({})
@@ -216,13 +217,13 @@ ApplicationWindow {
                     id: viewButton
                     text: root.backend.listView ? "Show as cards" : "Show as list"
                     onClicked: root.backend.listView = !root.backend.listView
-                    KeyNavigation.right: updateButton.visible ? updateButton : playButton; KeyNavigation.down: grid; KeyNavigation.left: search
+                    KeyNavigation.right: updateButton; KeyNavigation.down: grid; KeyNavigation.left: search
                 }
                 Press {
                     id: updateButton
-                    visible: root.summary.updates > 0
-                    text: "Update all (" + root.summary.updates + ")"
-                    onClicked: root.backend.updateAll()
+                    primary: root.updates.count > 0 || root.updates.restart; size: primary ? 20 : 15
+                    text: root.updates.restart ? "Restart" : root.updates.count ? "Updates (" + root.updates.count + ")" : "Updates"
+                    onClicked: updater.open()
                     KeyNavigation.right: playButton; KeyNavigation.down: grid
                 }
                 ColumnLayout {
@@ -240,7 +241,7 @@ ApplicationWindow {
                     text: root.engine.installed ? "Play" : "Install engine"
                     enabled: !root.engine.busy
                     onClicked: root.engine.installed ? root.backend.play() : root.backend.installEngine()
-                    KeyNavigation.down: grid; KeyNavigation.left: updateButton.visible ? updateButton : viewButton
+                    KeyNavigation.down: grid; KeyNavigation.left: updateButton
                 }
             }
         }
@@ -760,6 +761,89 @@ ApplicationWindow {
                 spacing: 10 * root.u
                 Press { id: keepButton; text: "Keep"; onClicked: remover.close(); KeyNavigation.right: deleteButton }
                 Press { id: deleteButton; text: "Remove"; primary: true; size: 20; onClicked: { root.backend.remove(remover.who.key); remover.close() } }
+            }
+        }
+    }
+
+    component UpdateRow: RowLayout {
+        id: updateRow
+        property string name
+        property string detail
+        property bool warning: false
+        property var job: ({})
+        property alias button: actButton.text
+        property alias act: actButton
+        signal pressed()
+        width: parent ? parent.width : 0
+        spacing: 14 * root.u
+        ColumnLayout {
+            Layout.fillWidth: true; spacing: 4 * root.u
+            Title { Layout.fillWidth: true; text: updateRow.name }
+            Label { Layout.fillWidth: true; wrapMode: Text.Wrap; text: updateRow.detail; color: updateRow.warning ? root.warn : root.soft }
+            Bar { Layout.fillWidth: true; visible: !!updateRow.job.busy; value: updateRow.job.progress || 0 }
+        }
+        Press { id: actButton; primary: true; size: 20; visible: text !== ""; onClicked: updateRow.pressed() }
+    }
+    Popup {
+        id: updater
+        readonly property var info: root.updates
+        readonly property var buttons: [appRow.act, engineRow.act, charactersRow.act, olderButton, againButton, closeButton]
+        function step(by) {
+            const usable = buttons.filter(b => b.visible && b.enabled)
+            const at = usable.findIndex(b => b.activeFocus)
+            usable[Math.max(0, Math.min(usable.length - 1, at + by))].forceActiveFocus()
+        }
+        anchors.centerIn: Overlay.overlay
+        width: 600 * root.u; padding: 26 * root.u
+        modal: true; focus: true
+        onOpened: (buttons.find(b => b.visible && b.primary) || closeButton).forceActiveFocus()
+        onClosed: root.refocus()
+        Overlay.modal: Rectangle { color: "#b3050610" }
+        background: Rectangle { color: root.panel; border { width: 2 * root.u; color: root.line } }
+        contentItem: Column {
+            spacing: 20 * root.u
+            Keys.onUpPressed: updater.step(-1)
+            Keys.onLeftPressed: updater.step(-1)
+            Keys.onDownPressed: updater.step(1)
+            Keys.onRightPressed: updater.step(1)
+            Title { text: "Updates"; font.pixelSize: Math.round(34 * root.u) }
+            UpdateRow {
+                id: appRow
+                visible: updater.info.app !== "" || updater.info.restart
+                name: "Ikemen Roster " + (updater.info.restart ? "" : updater.info.app)
+                job: updater.info.appJob
+                warning: !!job.error
+                detail: updater.info.restart ? "The other version is in place. Restart the app to use it."
+                      : job.busy || job.error ? job.text
+                      : updater.info.canInstallApp ? "You have " + updater.info.version + ". The old version is kept, so you can go back."
+                      : "You have " + updater.info.version + ", run from source. Update it with git pull, or get the AppImage."
+                button: updater.info.restart ? "Restart now" : job.busy ? "" : updater.info.canInstallApp ? (job.error ? "Retry" : "Update") : "Open page"
+                onPressed: updater.info.restart ? root.backend.restart() : root.backend.updateApp()
+            }
+            UpdateRow {
+                id: engineRow
+                visible: updater.info.engine !== ""
+                name: "Ikemen GO " + updater.info.engine
+                job: root.engine
+                warning: !!job.error
+                detail: job.busy || job.error ? job.text : "You have " + root.engine.version + ". Your characters, stages, saves and select screen list are kept."
+                button: job.busy ? "" : job.error ? "Retry" : "Update"
+                onPressed: root.backend.installEngine()
+            }
+            UpdateRow {
+                id: charactersRow
+                visible: updater.info.characters > 0
+                name: updater.info.characters + (updater.info.characters === 1 ? " character" : " characters")
+                detail: "The creators have published newer files."
+                button: "Update all"
+                onPressed: { root.showDownloads = true; root.backend.updateAll(); updater.close() }
+            }
+            Label { visible: text !== ""; width: parent.width; wrapMode: Text.Wrap; color: root.soft; text: updater.info.status }
+            Row {
+                spacing: 10 * root.u
+                Press { id: olderButton; visible: updater.info.older !== "" && !updater.info.appJob.busy; text: "Go back to " + updater.info.older; onClicked: root.backend.rollBack() }
+                Press { id: againButton; text: "Check again"; enabled: !updater.info.checking; onClicked: root.backend.checkUpdates() }
+                Press { id: closeButton; text: "Close"; onClicked: updater.close() }
             }
         }
     }

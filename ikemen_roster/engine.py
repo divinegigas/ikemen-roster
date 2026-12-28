@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 
@@ -33,7 +34,7 @@ def parse_version(text):
 def latest_release(url=RELEASES):
     """Newest stable Linux build; release candidates and nightlies are skipped."""
     best = None
-    data = net.get_json(url, {"Accept": "application/vnd.github+json"})
+    data = net.get_json(net.source(url), {"Accept": "application/vnd.github+json"})
     for item in data if isinstance(data, list) else [data]:
         version = parse_version(item.get("tag_name"))
         if not version or version < MINIMUM or item.get("prerelease") or item.get("draft"):
@@ -63,6 +64,7 @@ class Engine:
         self.binary = os.path.join(self.folder, BINARY)
         self.select_def = os.path.join(self.folder, "data", "select.def")
         self.chars_dir = os.path.join(self.folder, "chars")
+        self.lock = threading.RLock()  # held while changing the state file, select.def or select screen
 
     # -- what's installed ------------------------------------------------------------
     @property
@@ -101,7 +103,11 @@ class Engine:
             path = net.download(release.url, temp, progress, cancelled, release.sha256, release.size)
             self.install_zip(path, release.version, cancelled)
         finally:
-            shutil.rmtree(os.path.dirname(temp), ignore_errors=True)
+            shutil.rmtree(temp, ignore_errors=True)  # only ours: characters may be downloading next to it
+            try:
+                os.rmdir(os.path.dirname(temp))
+            except OSError:
+                pass
 
     def install_zip(self, path, version, cancelled=None):
         work = path + ".unpacked"
@@ -144,10 +150,11 @@ class Engine:
         for name in (BINARY, "Ikemen_GO.command"):  # the zip ships the .command without +x
             if os.path.exists(os.path.join(self.folder, name)):
                 os.chmod(os.path.join(self.folder, name), 0o755)
-        state = self.state()
-        state["engine"] = version
-        self.save_state(state)
-        grid.fit(self)  # an update restores the stock select screen, so re-apply our size
+        with self.lock:
+            state = self.state()
+            state["engine"] = version
+            self.save_state(state)
+            grid.fit(self)  # an update restores the stock select screen, so re-apply our size
 
     # -- playing ---------------------------------------------------------------------
     def missing_libraries(self):

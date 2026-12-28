@@ -16,6 +16,10 @@ USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) IkemenRoster/" + __version__
 TIMEOUT = 30
 
 
+class NotModified(Exception):
+    pass
+
+
 def _context():
     # Fedora and Ubuntu keep CA certificates in different places, so the app brings its
     # own (certifi). SSL_CERT_FILE still wins for people behind a company proxy.
@@ -39,6 +43,8 @@ def _open(url, headers=None, method=None):
     try:
         return _opener.open(request, timeout=TIMEOUT)
     except urllib.error.HTTPError as e:
+        if e.code == 304:
+            raise NotModified() from e
         if e.code in (404, 410):
             raise DownloadError(f"{host} says this file no longer exists. The creator may have moved it; "
                               "open their page to look for a new link.") from e
@@ -68,6 +74,26 @@ def get_bytes(url, headers=None, limit=20_000_000):
     if len(data) > limit:
         raise RosterError("The server sent far more data than expected, so it was ignored.")
     return data
+
+
+def source(url):
+    """`url`, or the same path on IKEMEN_ROSTER_SERVER: a stand-in for GitHub when testing updates."""
+    server = os.environ.get("IKEMEN_ROSTER_SERVER")
+    return server.rstrip("/") + url[url.index("/", 8):] if server else url
+
+
+def get_changed(url, headers=None, limit=20_000_000):
+    """(content, etag), or None if the server says it's the copy named in If-None-Match."""
+    try:
+        with _open(url, headers) as r:
+            data, etag = r.read(limit + 1), r.headers.get("ETag") or ""
+    except NotModified:
+        return None
+    except (OSError, http.client.HTTPException) as e:
+        raise RosterError("The connection dropped. Retry.") from e
+    if len(data) > limit:
+        raise RosterError("The server sent far more data than expected, so it was ignored.")
+    return data, etag
 
 
 def head(url):

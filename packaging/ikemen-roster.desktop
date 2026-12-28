@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Ikemen Roster
+Comment=Install Ikemen GO and pick your fighters
+Exec=ikemen-roster
+Icon=ikemen-roster
+Terminal=false
+Categories=Game;ArcadeGame;

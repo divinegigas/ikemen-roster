@@ -2,7 +2,6 @@
 import hashlib
 import os
 import shutil
-import threading
 import time
 import uuid
 
@@ -18,7 +17,7 @@ def file_hash(path):
 class Manager:
     def __init__(self, engine):
         self.engine = engine
-        self.lock = threading.RLock()  # downloads run side by side; edits to the game folder don't
+        self.lock = engine.lock  # downloads run side by side; edits to the game folder don't
 
     def installed(self):
         """{id: record} for characters this app installed that are still on disk."""
