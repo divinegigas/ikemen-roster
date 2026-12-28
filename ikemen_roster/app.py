@@ -19,9 +19,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PARALLEL_DOWNLOADS = 3
 IDLE = {"text": "", "progress": 0.0, "busy": False, "error": False, "watching": False}
 FACETS = ("game", "creator", "style")
+MANY = 10  # creators listed before "More creators"
 
 
 def megabytes(size):
+    if size < 1e5:
+        return f"{max(1, round(size / 1e3))} KB"
     return f"{size / 1e9:.2f} GB" if size >= 1e9 else f"{size / 1e6:.1f} MB"
 
 
@@ -72,6 +75,7 @@ class Roster(QAbstractListModel):
 class Backend(QObject):
     changed = Signal()
     toast = Signal(str)
+    trouble = Signal(str, str)  # message, key of the character it's about
     _update = Signal(str, dict)  # these three cross from worker threads to the window's thread
     _done = Signal(str, bool)
     _portrait = Signal(str, str)
@@ -83,6 +87,8 @@ class Backend(QObject):
         self.entries = {e["id"]: e for e in self.catalog["characters"]}
         self.roster = Roster(self)
         self.filters = {"search": "", "show": "all", **dict.fromkeys(FACETS, "")}
+        self.all_creators = False
+        self._sidebar = None
         self.ticked, self.jobs, self.cancels, self.watches, self.portraits = set(), {}, {}, {}, {}
         self.waiting = []  # characters picked before the engine was installed
         self.pool = QThreadPool(self)
@@ -92,8 +98,15 @@ class Backend(QObject):
         self._update.connect(self._apply)
         self._done.connect(self._finished)
         self._portrait.connect(self._got_portrait)
+        self.changed.connect(self._forget_sidebar)  # connected first, so it runs before the window reads it
         self.watch_timer = QTimer(self)
         self.watch_timer.timeout.connect(self._check_downloads)
+        self.game_timer = QTimer(self)
+        self.game_timer.timeout.connect(self._check_game)
+        self.portrait_timer = QTimer(self)
+        self.portrait_timer.setSingleShot(True)
+        self.portrait_timer.setInterval(100)
+        self.portrait_timer.timeout.connect(self._refresh)
         self._use_folder(self.settings["folder"])
 
     def _use_folder(self, folder):
@@ -129,7 +142,7 @@ class Backend(QObject):
         url = QUrl.fromLocalFile(path).toString() if path else ""
         if self.portraits.get(key, "") != url:
             self.portraits[key] = url
-            self._refresh()
+            self.portrait_timer.start()  # hundreds can arrive together; redraw once for the lot
 
     def _outdated(self, key):
         return key in self.records and key in self.entries and \
@@ -144,7 +157,8 @@ class Backend(QObject):
                     "ticked": key in self.ticked, "portrait": self.portraits.get(key, "") , **job, **values}
         rows = [row(k, name=e["name"], creator=e["creator"], game=e["game"], style=e.get("style") or "Not stated",
                     engine=e.get("engine", ""), origin=e.get("origin", ""), adult=bool(e.get("adult")),
-                    bonus=bool(e.get("bonus")), sizeText=megabytes(e.get("size") or 0),
+                    bonus=bool(e.get("bonus")),
+                    sizeText=(f"{e['count']} characters, " if e.get("count", 1) > 1 else "") + megabytes(e.get("size") or 0),
                     portrait=self.portraits.get(k, "") if k in self.records else "")
                 for k, e in self.entries.items()]
         rows += [row(k, name=r["chars"][0]["name"], creator=r["chars"][0]["author"] or "Unknown", game="Added by you",
@@ -159,7 +173,8 @@ class Backend(QObject):
     def _matches(self, row, skip=None):
         f = self.filters
         words = f["search"].lower().split()
-        haystack = " ".join((row["name"], row["creator"], row["game"], row["origin"], row["style"])).lower()
+        haystack = " ".join((row["name"], row["creator"], row["game"], row["origin"],
+                             "" if row["style"] == "Not stated" else row["style"])).lower()
         shown = {"all": True, "installed": row["installed"], "missing": not row["installed"],
                  "updates": row["update"]}[f["show"]]
         return shown and all(w in haystack for w in words) and \
@@ -177,6 +192,14 @@ class Backend(QObject):
     @Property("QVariantList", notify=changed)
     def sidebar(self):
         """Flat rows for the filter list: headings and choices with counts."""
+        if self._sidebar is None:  # every row of the list reads this, so work it out once per change
+            self._sidebar = self._build_sidebar()
+        return self._sidebar
+
+    def _forget_sidebar(self):
+        self._sidebar = None
+
+    def _build_sidebar(self):
         rows = []
 
         def choice(kind, value, label, count):
@@ -192,8 +215,14 @@ class Backend(QObject):
             counts = Counter(r[kind] for r in self.rows if self._matches(r, skip=kind))
             if self.filters[kind]:
                 counts.setdefault(self.filters[kind], 0)
-            for value, count in sorted(counts.items(), key=lambda c: (-c[1], c[0])):
-                choice(kind, value, value, count)
+            ranked = sorted(counts.items(), key=lambda c: (-c[1], c[0].lower()))
+            foldable = kind == "creator" and len(ranked) > MANY + 2
+            for place, (value, count) in enumerate(ranked):
+                if not foldable or self.all_creators or place < MANY or value == self.filters[kind]:
+                    choice(kind, value, value, count)
+            if foldable:
+                rows.append({"heading": False, "kind": "more", "value": "", "active": False, "count": len(ranked),
+                             "label": "Fewer creators" if self.all_creators else "More creators"})
         rows.append({"heading": True, "label": "Adult content", "kind": "", "value": "", "count": 0, "active": False})
         rows.append({"heading": False, "kind": "adult", "value": "", "label": "Show it too", "active": self.showAdult,
                      "count": "On" if self.showAdult else "Off"})
@@ -204,6 +233,10 @@ class Backend(QObject):
         """Choosing an active game, creator or style again clears it."""
         if kind == "adult":
             self.showAdult = not self.showAdult
+            return
+        if kind == "more":
+            self.all_creators = not self.all_creators
+            self.changed.emit()
             return
         self.filters[kind] = "" if kind in FACETS and self.filters[kind] == value else value
         self._refresh()
@@ -375,10 +408,25 @@ class Backend(QObject):
     @Slot()
     def play(self):
         try:
-            self.engine.play()
+            self.game = self.engine.play()
             self.toast.emit("Starting Ikemen GO")
+            self.game_timer.start(1000)
         except RosterError as e:
             self.toast.emit(str(e))
+
+    def _check_game(self):
+        """Name the character if one keeps the game from opening."""
+        folder = self.engine.blocked_by()
+        if folder or self.game.poll() is not None:
+            self.game_timer.stop()
+        if not folder:
+            return
+        key = next((k for k, r in self.records.items() if folder in (c["folder"] for c in r["chars"])), "folder:" + folder)
+        name = self.records[key]["chars"][0]["name"] if key in self.records else \
+            self.locals.get(key, {}).get("name", folder)
+        self.clearFilters()
+        self.trouble.emit(f"{name} is damaged and stops Ikemen GO from opening. Close the game's error window, "
+                          "remove this character, then press Play again.", key)
 
     # -- characters ------------------------------------------------------------------
     @Slot()

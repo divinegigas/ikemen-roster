@@ -49,6 +49,13 @@ ApplicationWindow {
             if (row >= 0 && grid.currentIndex !== row) grid.currentIndex = row
         }
         function onToast(message) { toast.show(message) }
+        function onTrouble(message, key) {
+            root.showDownloads = false
+            const row = root.backend.model.indexOf(key)
+            if (row >= 0) { root.pick(row); grid.currentIndex = row }
+            toast.show(message)
+            hide.interval = 60000; hide.restart() // the game's own window is in front; keep it up, a click closes it
+        }
     }
     Component.onCompleted: { pick(0); refocus() }
 
@@ -331,9 +338,15 @@ ApplicationWindow {
             height: Math.round(62 * root.u)
             ListView {
                 id: picks
-                anchors { left: parent.left; right: selectAll.left; leftMargin: 18 * root.u; rightMargin: 10 * root.u; verticalCenter: parent.verticalCenter }
+                anchors { left: parent.left; right: morePicks.visible ? morePicks.left : selectAll.left; leftMargin: 18 * root.u; rightMargin: 10 * root.u; verticalCenter: parent.verticalCenter }
                 height: 42 * root.u
                 orientation: ListView.Horizontal; spacing: 8 * root.u; clip: true
+                function scroll(by) {
+                    glide.to = Math.max(0, Math.min(contentWidth - width, contentX + by))
+                    glide.restart()
+                }
+                NumberAnimation { id: glide; target: picks; property: "contentX"; duration: 160; easing.type: Easing.OutCubic }
+                WheelHandler { onWheel: event => picks.scroll(-(event.angleDelta.y || event.angleDelta.x)) }
                 boundsBehavior: Flickable.StopAtBounds
                 model: root.backend.bundles.length
                 Keys.onDownPressed: root.refocus()
@@ -359,6 +372,14 @@ ApplicationWindow {
                     HoverHandler { id: chipHover; cursorShape: Qt.PointingHandCursor }
                     TapHandler { onTapped: { picks.currentIndex = chip.index; root.backend.tickBundle(chip.index) } }
                 }
+            }
+            Press {
+                id: morePicks
+                visible: picks.contentWidth > parent.width - selectAll.width - 46 * root.u
+                anchors { right: selectAll.left; rightMargin: 8 * root.u; verticalCenter: parent.verticalCenter }
+                focusPolicy: Qt.NoFocus // arrow keys already scroll the picks
+                text: picks.atXEnd ? "Back" : "More"
+                onClicked: picks.scroll(picks.atXEnd ? -picks.contentWidth : picks.width * 0.8)
             }
             Press {
                 id: selectAll
@@ -459,7 +480,7 @@ ApplicationWindow {
                         Badge { visible: cell.model.installed && !cell.model.update; label: "Installed" }
                         Label { Layout.preferredWidth: 100 * root.u; text: cell.model.creator; color: root.soft }
                         Label { Layout.preferredWidth: 128 * root.u; text: cell.model.game; color: root.soft }
-                        Label { Layout.preferredWidth: 66 * root.u; text: cell.model.sizeText; color: root.soft; horizontalAlignment: Text.AlignRight }
+                        Label { Layout.preferredWidth: 66 * root.u; text: cell.model.sizeText.replace(/.*, /, ""); color: root.soft; horizontalAlignment: Text.AlignRight }
                     }
                     Badge {
                         visible: !grid.rows && (cell.model.installed || cell.model.update)

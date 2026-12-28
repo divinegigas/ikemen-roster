@@ -167,6 +167,22 @@ class EngineTests(Case):
         self.assertEqual(e.version, "1.1.0")
         self.assertEqual(read(".roster-backup", engine.BINARY), "v1")
 
+    def test_names_the_character_that_blocks_the_game(self):
+        e = engine.Engine(self.dir)
+        self.assertIsNone(e.blocked_by())
+        for text, folder in (("WARNING: x\nPanic: failed to preload chars/Ms Marvel/MsMarvel.def: EOF\n", "Ms Marvel"),
+                             ("Check D: We are GOOD\n", None)):
+            with open(os.path.join(self.dir, "last-run.log"), "w") as f:
+                f.write(text)
+            self.assertEqual(e.blocked_by(), folder)
+
+    def test_grid_limits(self):
+        self.assertEqual(grid._most(grid.SMALL_PITCH), 300)
+        for slots in (80, 320, 540):
+            columns, rows, pitch = grid.layout(slots)
+            self.assertGreaterEqual(columns * rows, slots)
+        self.assertGreaterEqual(grid.layout(320)[2], grid.SMALL_PITCH)
+
     def test_grid_grows_and_survives_update(self):
         e = engine.Engine(self.p("game"))
         files = {engine.BINARY: "v1", "data/select.def": "[Characters]\n" + "".join(f"c{i}\n" for i in range(200)),
@@ -219,6 +235,9 @@ class Updates(unittest.TestCase):
         new = manager.Manager.has_update
         self.assertFalse(new({"sha256": "AB", "size": 1, "modified": "2026-02-01"}, {"sha256": "ab", "size": 2}))
         self.assertTrue(new({"sha256": "cd"}, {"sha256": "ab"}))
+        # the creator's file was already newer than the catalog when it was installed
+        self.assertFalse(new({"sha256": "cd"}, {"sha256": "ab", "listed": "CD"}))
+        self.assertTrue(new({"sha256": "ef"}, {"sha256": "ab", "listed": "cd"}))
         self.assertTrue(new({"size": 2}, {"sha256": "ab", "size": 1}))
         self.assertTrue(new({"size": 1, "modified": "2026-02-01"}, {"size": 1, "modified": "2026-01-01"}))
         self.assertFalse(new({"size": 1, "modified": "2026-01-01"}, {"size": 1, "modified": "2026-01-01"}))
@@ -310,6 +329,42 @@ class Network(Case):
     def test_clean_env(self):
         self.assertEqual(env.clean_env({"LD_LIBRARY_PATH": "/tmp/.mount", "LD_LIBRARY_PATH_ORIG": "/mine", "A": "1"}),
                          {"LD_LIBRARY_PATH": "/mine", "A": "1"})
+
+
+class CatalogTest(unittest.TestCase):
+    """The shipped catalog.json, and the builder's page reading."""
+
+    @classmethod
+    def setUpClass(cls):
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        with open(os.path.join(root, "catalog.json"), encoding="utf-8") as f:
+            cls.catalog = json.load(f)
+        sys.path.insert(0, os.path.join(root, "tools"))
+        import build_catalog
+        cls.builder = build_catalog
+
+    def test_entries_are_complete(self):
+        entries = self.catalog["characters"]
+        self.assertEqual(len({e["id"] for e in entries}), len(entries))
+        for e in entries:
+            for field in ("name", "creator", "game", "style", "size", "engine", "page", "url", "sha256"):
+                self.assertTrue(e.get(field), (e["id"], field))
+            self.assertTrue(e["url"].startswith("https://"), e["url"])
+
+    def test_bundles_exist_and_hide_nothing_adult(self):
+        known = {e["id"]: e for e in self.catalog["characters"]}
+        for bundle in self.catalog["bundles"]:
+            for i in bundle["ids"]:
+                self.assertIn(i, known)
+                self.assertFalse(known[i].get("adult"), i)
+
+    def test_links_on_old_pages(self):
+        page = """<a href="a.rar">A</a> <a href=b.rar><b>B <a href='c d.rar'>C</a>
+                  <area shape="rect" coords="1,2" href="e.rar"> <a href="f.htm">F</a>"""
+        found = dict(self.builder.links(page, "https://x.org/p/"))
+        self.assertEqual(found, {"https://x.org/p/a.rar": "A", "https://x.org/p/b.rar": "B",
+                                 "https://x.org/p/c%20d.rar": "C", "https://x.org/p/e.rar": "",
+                                 "https://x.org/p/f.htm": "F"})
 
 
 if __name__ == "__main__":

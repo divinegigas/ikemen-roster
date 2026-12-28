@@ -29,12 +29,13 @@ def _context():
 _opener = None
 
 
-def _open(url, headers=None):
+def _open(url, headers=None, method=None):
     global _opener
     if _opener is None:
         _opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=_context()))
     host = urllib.parse.urlsplit(url).hostname or url
-    request = urllib.request.Request(quote_url(url), headers={"User-Agent": USER_AGENT, **(headers or {})})
+    request = urllib.request.Request(quote_url(url), headers={"User-Agent": USER_AGENT, **(headers or {})},
+                                     method=method)
     try:
         return _opener.open(request, timeout=TIMEOUT)
     except urllib.error.HTTPError as e:
@@ -67,6 +68,12 @@ def get_bytes(url, headers=None, limit=20_000_000):
     if len(data) > limit:
         raise RosterError("The server sent far more data than expected, so it was ignored.")
     return data
+
+
+def head(url):
+    """Just the headers, to check a link without downloading the file."""
+    with _open(url, method="HEAD") as r:
+        return r.headers
 
 
 def get_text(url, headers=None):

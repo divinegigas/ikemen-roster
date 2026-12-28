@@ -47,7 +47,9 @@ class Manager:
     def has_update(entry, record):
         """Is the creator's file different from the one that was installed?"""
         if entry.get("sha256") and record.get("sha256"):
-            return entry["sha256"].lower() != record["sha256"].lower()
+            # A creator can replace a file before the catalog hears of it. Having installed the newer
+            # file from this same catalog entry isn't being out of date.
+            return entry["sha256"].lower() not in (record["sha256"].lower(), (record.get("listed") or "").lower())
         if entry.get("size") and record.get("size") and entry["size"] != record["size"]:
             return True
         return bool(entry.get("modified") and record.get("modified") and entry["modified"] > record["modified"])
@@ -108,6 +110,7 @@ class Manager:
             for folder in set(before.values()) - {c["folder"] for c in chars}:
                 self._delete(folder)  # the new version of the archive dropped or renamed it
             record = {"chars": chars, "size": size, "sha256": digest, "modified": entry.get("modified"),
+                      "listed": entry.get("sha256"),
                       "installed": int(time.time())}
             state["characters"][key] = record
             self.engine.save_state(state)

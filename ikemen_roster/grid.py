@@ -9,6 +9,7 @@ STOCK = "data/ikemen1/system.def"
 MARK = "; Resized by Ikemen Roster. The original is system.def.roster-original\n"
 # Space between the two big portraits on the stock 1280x720 select screen
 AREA_X, AREA_Y, AREA_W, AREA_H = 484, 104, 312, 450
+SMALL_PITCH = 20  # below this it's hard to tell who's who
 STOCK_PITCH = 28  # 24 px cell + 4 px gap, the size the stock artwork is scaled for
 
 
@@ -75,7 +76,15 @@ def fit(engine):
         return (f"Your roster needs {used} slots, but at most {columns * rows} fit on the select screen. "
                 "Remove some characters.")
     _resize(path, columns, rows, pitch)
-    return f"The select screen was enlarged to {columns * rows} slots to fit your roster."
+    message = f"The select screen was enlarged to {columns * rows} slots to fit your roster."
+    if pitch < SMALL_PITCH:
+        message += f" The pictures are small now. For bigger ones, keep it under {_most(SMALL_PITCH)} characters."
+    return message
+
+
+def _most(pitch):
+    """How many characters fit before the cells get smaller than `pitch`, rounded down to a tidy number."""
+    return ((AREA_W // pitch) * (AREA_H // pitch) - 20) // 50 * 50
 
 
 def _resize(path, columns, rows, pitch):

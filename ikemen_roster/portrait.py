@@ -127,7 +127,9 @@ def _v1(data, act):
             nodes.append(nodes[link])
         else:
             if not same or palette is None:
-                marker = data.rfind(b"\x0c", start + 128, max(start + 128, end - 768))
+                marker = start + length - 769  # where it belongs; some tools leave stray bytes after it
+                if length < 897 or data[marker:marker + 1] != b"\x0c":
+                    marker = data.rfind(b"\x0c", start + 128, max(start + 128, end - 768))
                 raw = data[marker + 1:marker + 769] if marker >= 0 else data[end - 768:end]
                 palette = [(*raw[i:i + 3], 255) for i in range(0, len(raw) - 2, 3)]
                 shared = index == 0  # sprites sharing the first palette are recoloured by pal1
@@ -219,7 +221,17 @@ def read(def_path):
                            QImage.Format.Format_RGBA8888).copy()
     except (struct.error, IndexError, KeyError, ValueError):
         return None  # a damaged or unusual file just keeps its initial card
-    return None if image.isNull() else image
+    if image.isNull() or not _visible(image):
+        return None
+    return image
+
+
+def _visible(image):
+    """False for blank portraits, which some characters have as a placeholder."""
+    from PySide6.QtCore import Qt
+    small = image.scaled(16, 16, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    colors = {small.pixel(x, y) for x in range(16) for y in range(16)}
+    return len(colors) > 1
 
 
 def cached(def_path):

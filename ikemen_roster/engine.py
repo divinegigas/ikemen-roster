@@ -169,6 +169,18 @@ class Engine:
                               f"and run:  sudo dnf install {packages}")
         return env.spawn([self.binary], cwd=self.folder, log=os.path.join(self.folder, "last-run.log"))
 
+    def blocked_by(self):
+        """The chars/ folder of a character that stopped the last start, or None.
+
+        One damaged character on the select screen keeps the whole game from opening.
+        """
+        try:
+            with open(os.path.join(self.folder, "last-run.log"), encoding="utf-8", errors="replace") as f:
+                found = re.search(r"^Panic: failed to preload chars/(.+?)/", f.read(), re.M)
+        except OSError:
+            return None
+        return found and found[1]
+
     def add_shortcut(self):
         """Put Ikemen GO in the desktop's app menu."""
         data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
